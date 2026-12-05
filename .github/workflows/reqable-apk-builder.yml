@@ -1,22 +1,47 @@
 name: Reqable APK Builder
+run-name: "Reqable APK: ${{ inputs.app_identifier }}"
 
 on:
   workflow_dispatch:
     inputs:
       app_identifier:
-        description: 'Package name (com.example.app) or Google Drive / direct APK link'
+        description: 'Package name (com.example.app), Google Drive link, or direct APK/XAPK/APKS link'
         required: true
         type: string
       bypass_ssl:
-        description: 'Patch network_security_config to trust system + user CAs'
+        description: 'Trust Reqable/user CAs: patch network security config (adds one if missing, see below)'
         required: true
         type: boolean
         default: true
       inject_frida:
-        description: 'Inject Frida Gadget with the Tigon bypass script'
+        description: 'Inject Frida Gadget + bypass script (Tigon, OkHttp, WebView, generic TLS)'
         required: true
         type: boolean
         default: true
+      target_abi:
+        description: 'Native libraries to keep. auto = keep all ABIs in the APK (safest). arm64-v8a = smallest for modern phones, drops other ABIs'
+        required: true
+        type: choice
+        default: auto
+        options:
+          - auto
+          - arm64-v8a
+          - armeabi-v7a
+      remove_chinese_resources:
+        description: 'Remove Chinese (zh) language resources via a guarded apktool rebuild (falls back to keeping them if rebuild fails)'
+        required: true
+        type: boolean
+        default: false
+      add_missing_network_security_config:
+        description: 'If the app has no networkSecurityConfig, add one via a guarded apktool rebuild (falls back to a warning if rebuild fails)'
+        required: true
+        type: boolean
+        default: true
+      optimize_resources:
+        description: 'Run aapt2 optimize (resource dedupe/min-SDK filtering) before signing; falls back to unoptimized on failure'
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -30,21 +55,26 @@ jobs:
     name: Build Reqable-ready APK
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      ARTIFACT_NAME: Reqable-Ready-APK
+      NSC_STATUS: not requested
+      LANG_STATUS: kept
+      OPTIMIZE_STATUS: not requested
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: 'zulu'
           java-version: '17'
 
       - name: Cache Build Tools
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: tools_cache
-          key: reqable-apk-tools-v9-${{ runner.os }}-frida
+          key: reqable-apk-tools-v10-${{ runner.os }}-frida
 
       - name: Install Tools
         run: |
@@ -149,6 +179,51 @@ jobs:
           rm -rf download_work split_bundle.apks
           is_valid_zip base_app.apk || { echo "::error::base_app.apk is corrupted."; exit 1; }
           echo "base_app.apk is ready ($(du -h base_app.apk | cut -f1))."
+          echo "ORIGINAL_SIZE=$(stat -c%s base_app.apk)" >> "$GITHUB_ENV"
+
+      # Drop native libs for ABIs the user did not select (size win) and
+      # strip leftover signature files. Default "auto" keeps every ABI.
+      - name: Prune Native Libraries (ABI selection)
+        env:
+          TARGET_ABI: ${{ github.event.inputs.target_abi }}
+        run: |
+          set -e
+          TARGET_ABI="$TARGET_ABI" python3 - << 'PYEOF'
+          import os, re, zipfile, shutil, sys
+
+          target = os.environ.get("TARGET_ABI", "auto")
+          sig = re.compile(r"^META-INF/[^/]+\.(SF|RSA|DSA|EC)$|^META-INF/MANIFEST\.MF$")
+          with zipfile.ZipFile("base_app.apk") as z:
+              names = z.namelist()
+              abis = sorted({n.split("/")[1] for n in names
+                             if n.startswith("lib/") and len(n.split("/")) > 2})
+              if target != "auto" and abis and target not in abis:
+                  print(f"::error::Selected ABI {target} is not in this APK (has: {', '.join(abis)}). "
+                        "Choose auto or an ABI the APK contains.")
+                  sys.exit(1)
+              drop = [n for n in names
+                      if sig.match(n)
+                      or (target != "auto" and n.startswith("lib/")
+                          and len(n.split("/")) > 2 and n.split("/")[1] != target)]
+              kept = [a for a in abis if target == "auto" or a == target]
+              if drop:
+                  with zipfile.ZipFile("base_app_pruned.apk", "w") as zout:
+                      for item in z.infolist():
+                          if item.filename in drop:
+                              continue
+                          info = zipfile.ZipInfo(item.filename, date_time=item.date_time)
+                          info.compress_type = item.compress_type
+                          info.external_attr = item.external_attr
+                          zout.writestr(info, z.read(item.filename))
+                  shutil.move("base_app_pruned.apk", "base_app.apk")
+          print(f"Target ABI: {target}; ABIs kept: {', '.join(kept) if kept else 'none (no native libs)'}; "
+                f"entries removed: {len(drop)}")
+          env = os.environ.get("GITHUB_ENV")
+          if env:
+              with open(env, "a", encoding="utf-8") as fh:
+                  fh.write("ABIS_KEPT=" + (", ".join(kept) if kept else "none") + "\n")
+          PYEOF
+          unzip -tqq base_app.apk
 
       # Step 1: replace network_security_config in place
       - name: Patch Network Security Config (binary replace)
@@ -218,7 +293,12 @@ jobs:
               # The Frida/Tigon hooks below still apply; make the gap explicit.
               print("::warning::No networkSecurityConfig in the manifest; network security config was NOT patched. "
                     "Apps relying only on the platform default may still reject the Reqable CA unless the Frida hooks cover their TLS stack.")
-              summary("- Network security config: **not patched** (manifest has no networkSecurityConfig; Frida hooks still applied if enabled)")
+              summary("- Network security config: **not patched yet** (manifest has none; guarded add step may add one)")
+              env = os.environ.get("GITHUB_ENV")
+              if env:
+                  with open(env, "a", encoding="utf-8") as fh:
+                      fh.write("NSC_MISSING=1\n")
+                      fh.write("NSC_STATUS=missing in manifest\n")
               sys.exit(0)
 
           resources = dump("dump", "resources", apk)
@@ -256,6 +336,10 @@ jobs:
 
           print("network_security_config replaced:", target_paths)
           summary("- Network security config: patched to trust system + user CAs (" + ", ".join(target_paths) + ")")
+          env = os.environ.get("GITHUB_ENV")
+          if env:
+              with open(env, "a", encoding="utf-8") as fh:
+                  fh.write("NSC_STATUS=patched (system + user CAs)\n")
           PYEOF
 
           if [ -f base_app_patched.apk ]; then
@@ -263,6 +347,111 @@ jobs:
             mv base_app_patched.apk base_app.apk
           fi
           rm -rf reqable_work
+
+      # Guarded resource rebuild: the only sound way to (a) add a missing
+      # networkSecurityConfig and (b) remove zh language resources is to
+      # decode resources with apktool, edit, and rebuild so resources.arsc
+      # stays consistent. Deleting res/values-zh* files alone would leave
+      # dangling arsc entries and can crash the app. Any failure here keeps
+      # the unmodified APK and only warns.
+      - name: Resource Rebuild (add NSC / remove Chinese resources)
+        if: ${{ github.event.inputs.remove_chinese_resources == 'true' || (github.event.inputs.bypass_ssl == 'true' && github.event.inputs.add_missing_network_security_config == 'true') }}
+        env:
+          REMOVE_ZH: ${{ github.event.inputs.remove_chinese_resources }}
+          ADD_NSC: ${{ github.event.inputs.add_missing_network_security_config }}
+          BYPASS_SSL: ${{ github.event.inputs.bypass_ssl }}
+        run: |
+          set -e
+          NEED_NSC=0
+          if [ "$BYPASS_SSL" = "true" ] && [ "$ADD_NSC" = "true" ] && [ "${NSC_MISSING:-0}" = "1" ]; then
+            NEED_NSC=1
+          fi
+          if [ "$REMOVE_ZH" != "true" ] && [ "$NEED_NSC" != "1" ]; then
+            echo "Nothing to do (network security config already handled, zh removal off)."
+            exit 0
+          fi
+          AAPT2=$(find /usr/local/lib/android/sdk/build-tools -type f -name "aapt2" 2>/dev/null | sort -V | tail -n1)
+          PKG_BEFORE=""
+          if [ -n "$AAPT2" ]; then
+            PKG_BEFORE=$("$AAPT2" dump badging base_app.apk 2>/dev/null | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n1)
+          fi
+          cp base_app.apk base_app_before_res.apk
+          rm -rf dec_res base_app_res.apk
+          OK=1
+          java -Xmx5g -jar tools_cache/apktool.jar d --no-src -f base_app.apk -o dec_res || OK=0
+          if [ "$OK" = "1" ]; then
+            NEED_NSC="$NEED_NSC" REMOVE_ZH="$REMOVE_ZH" python3 - << 'PYEOF' || OK=0
+          import glob, os, re, shutil, sys
+
+          if os.environ.get("REMOVE_ZH") == "true":
+              removed = []
+              for d in sorted(glob.glob("dec_res/res/*")):
+                  name = os.path.basename(d)
+                  # values-zh, values-zh-rCN, drawable-zh-..., values-b+zh+...
+                  if re.search(r"(^|-)zh($|-|\+)", name) or "+zh" in name:
+                      shutil.rmtree(d)
+                      removed.append(name)
+              print("Chinese resource dirs removed:", ", ".join(removed) if removed else "none found")
+
+          if os.environ.get("NEED_NSC") == "1":
+              manifest_path = "dec_res/AndroidManifest.xml"
+              text = open(manifest_path, encoding="utf-8").read()
+              if "networkSecurityConfig" not in text:
+                  new_text, n = re.subn(r"(<application\b)",
+                                        r'\1 android:networkSecurityConfig="@xml/network_security_config"',
+                                        text, count=1)
+                  if n != 1:
+                      print("Could not find <application> in decoded manifest.")
+                      sys.exit(1)
+                  open(manifest_path, "w", encoding="utf-8").write(new_text)
+              os.makedirs("dec_res/res/xml", exist_ok=True)
+              with open("dec_res/res/xml/network_security_config.xml", "w", encoding="utf-8") as fh:
+                  fh.write('<?xml version="1.0" encoding="utf-8"?>\n'
+                           '<network-security-config>\n'
+                           '    <base-config cleartextTrafficPermitted="true">\n'
+                           '        <trust-anchors>\n'
+                           '            <certificates src="system" />\n'
+                           '            <certificates src="user" />\n'
+                           '        </trust-anchors>\n'
+                           '    </base-config>\n'
+                           '</network-security-config>\n')
+              print("networkSecurityConfig added to manifest + res/xml/network_security_config.xml written.")
+          PYEOF
+          fi
+          if [ "$OK" = "1" ]; then
+            java -Xmx5g -jar tools_cache/apktool.jar b dec_res -o base_app_res.apk || OK=0
+          fi
+          if [ "$OK" = "1" ] && [ -s base_app_res.apk ]; then
+            unzip -tqq base_app_res.apk || OK=0
+          else
+            OK=0
+          fi
+          if [ "$OK" = "1" ] && [ -n "$AAPT2" ] && [ -n "$PKG_BEFORE" ]; then
+            PKG_AFTER=$("$AAPT2" dump badging base_app_res.apk 2>/dev/null | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n1)
+            if [ "$PKG_AFTER" != "$PKG_BEFORE" ]; then
+              echo "::warning::Resource rebuild changed package ($PKG_BEFORE -> $PKG_AFTER); discarding it."
+              OK=0
+            fi
+            if [ "$OK" = "1" ] && [ "$NEED_NSC" = "1" ]; then
+              if ! "$AAPT2" dump xmltree base_app_res.apk --file AndroidManifest.xml 2>/dev/null | grep -q networkSecurityConfig; then
+                echo "::warning::Rebuilt APK still has no networkSecurityConfig; discarding it."
+                OK=0
+              fi
+            fi
+          fi
+          if [ "$OK" = "1" ]; then
+            mv base_app_res.apk base_app.apk
+            echo "Resource rebuild applied."
+            if [ "$NEED_NSC" = "1" ]; then echo "NSC_STATUS=added via resource rebuild (system + user CAs)" >> "$GITHUB_ENV"; fi
+            if [ "$REMOVE_ZH" = "true" ]; then echo "LANG_STATUS=Chinese (zh) resources removed" >> "$GITHUB_ENV"; fi
+          else
+            echo "::warning::Resource rebuild failed; keeping the APK without zh removal / added network security config."
+            mv base_app_before_res.apk base_app.apk
+            if [ "$REMOVE_ZH" = "true" ]; then echo "LANG_STATUS=zh removal failed, resources kept" >> "$GITHUB_ENV"; fi
+          fi
+          rm -rf dec_res base_app_before_res.apk base_app_res.apk
+          unzip -tqq base_app.apk
+
 
       # Step 2: inject Frida Gadget and the Tigon bypass script
       # This is the step the Muse/Tigon app actually needs.
@@ -322,6 +511,21 @@ jobs:
           EOF
           done
 
+          # Strip gadget debug symbols if a strip tool is available (size).
+          STRIP_BIN=$(find /usr/local/lib/android/sdk/ndk -path "*llvm-strip" -type f 2>/dev/null | sort -V | tail -n1)
+          if [ -z "$STRIP_BIN" ] && command -v llvm-strip >/dev/null 2>&1; then
+            STRIP_BIN=$(command -v llvm-strip)
+          fi
+          if [ -n "$STRIP_BIN" ]; then
+            for ABI in "${GADGET_ABIS[@]}"; do
+              "$STRIP_BIN" --strip-debug "gadget_work/${ABI}/libfrida-gadget.so" || echo "::warning::Could not strip gadget for $ABI; keeping it as-is."
+              test -s "gadget_work/${ABI}/libfrida-gadget.so"
+            done
+            echo "Frida Gadget debug symbols stripped with $STRIP_BIN"
+          else
+            echo "No llvm-strip found; gadget kept unstripped."
+          fi
+
           # 3. Tigon / Meta bypass script
           cat > gadget_work/bypass.js << 'JSEOF'
           'use strict';
@@ -331,6 +535,7 @@ jobs:
           // Hooks are installed at most once; retries only redo failed parts.
           var hookState = {
             genericTrust: false,
+            genericExtra: false,
             hucPinner: false,
             tigonHolder: false,
             tigonSetters: false
@@ -471,12 +676,52 @@ jobs:
             });
           }
 
+
+          // D. Well-known generic pinning: OkHttp, hostname verifier, WebView.
+          // Each class is optional; missing classes are fine.
+          function hookGenericExtra() {
+            if (hookState.genericExtra) return;
+            hookState.genericExtra = true;
+            Java.perform(function () {
+              try {
+                const Pinner = Java.use("okhttp3.CertificatePinner");
+                Pinner.check.overloads.forEach(function (ol) {
+                  ol.implementation = function () {
+                    log("OkHttp CertificatePinner.check bypassed");
+                  };
+                });
+                log("OkHttp CertificatePinner hooked");
+              } catch (e) {}
+              try {
+                const Verifier = Java.use("okhttp3.internal.tls.OkHostnameVerifier");
+                Verifier.verify.overloads.forEach(function (ol) {
+                  ol.implementation = function () { return true; };
+                });
+                log("OkHostnameVerifier hooked");
+              } catch (e) {}
+              try {
+                const WVC = Java.use("android.webkit.WebViewClient");
+                const onSslError = WVC.onReceivedSslError.overload(
+                  "android.webkit.WebView",
+                  "android.webkit.SslErrorHandler",
+                  "android.net.http.SslError"
+                );
+                onSslError.implementation = function (view, handler, error) {
+                  log("WebViewClient onReceivedSslError: proceeding");
+                  handler.proceed();
+                };
+                log("WebViewClient SSL error hook installed");
+              } catch (e) {}
+            });
+          }
+
           // Install immediately: the gadget is loaded from
           // Application.attachBaseContext, before Tigon initialises.
           // Retry briefly only if the Tigon class is not visible yet.
           var attempts = 0;
           function main() {
             hookGenericTrust();
+            hookGenericExtra();
             hookHucPinner();
             hookTigon();
             if ((!hookState.tigonHolder || !hookState.hucPinner) && attempts++ < 20) {
@@ -841,6 +1086,27 @@ jobs:
           PYEOF
           unzip -tqq base_app.apk
 
+      - name: Optimize Resources (aapt2, optional)
+        if: ${{ github.event.inputs.optimize_resources == 'true' }}
+        run: |
+          set -e
+          AAPT2=$(find /usr/local/lib/android/sdk/build-tools -type f -name "aapt2" 2>/dev/null | sort -V | tail -n1)
+          if [ -z "$AAPT2" ]; then
+            echo "::warning::aapt2 not found; skipping resource optimization."
+            echo "OPTIMIZE_STATUS=skipped (aapt2 not found)" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          if "$AAPT2" optimize -o base_app_opt.apk base_app.apk && unzip -tqq base_app_opt.apk; then
+            mv base_app_opt.apk base_app.apk
+            echo "aapt2 optimize applied."
+            echo "OPTIMIZE_STATUS=applied (aapt2 optimize)" >> "$GITHUB_ENV"
+          else
+            echo "::warning::aapt2 optimize failed; keeping unoptimized APK."
+            rm -f base_app_opt.apk
+            echo "OPTIMIZE_STATUS=failed, kept unoptimized" >> "$GITHUB_ENV"
+          fi
+
+
       # Align before signing: the zip rewrites above can break stored-file
       # alignment, and aligning after signing would invalidate the signature.
       - name: Zipalign APK
@@ -885,6 +1151,7 @@ jobs:
       - name: Verify Final APK (static checks)
         env:
           INJECT_FRIDA: ${{ github.event.inputs.inject_frida }}
+          TARGET_ABI: ${{ github.event.inputs.target_abi }}
         run: |
           set -e
           FINAL_APK=$(find output_signed -type f -name "*.apk" | LC_ALL=C sort | head -n1)
@@ -898,6 +1165,12 @@ jobs:
             printf '%s\n' "$BADGING" | head -n 5
             PACKAGE=$(printf '%s\n' "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n1)
             test -n "$PACKAGE" || { echo "::error::aapt2 dump badging did not report a package name."; exit 1; }
+            VERSION_NAME=$(printf '%s\n' "$BADGING" | sed -n "s/^package:.*versionName='\([^']*\)'.*/\1/p" | head -n1)
+            VERSION_CODE=$(printf '%s\n' "$BADGING" | sed -n "s/^package:.*versionCode='\([^']*\)'.*/\1/p" | head -n1)
+            echo "VERSION_NAME=${VERSION_NAME:-unknown}" >> "$GITHUB_ENV"
+            echo "VERSION_CODE=${VERSION_CODE:-unknown}" >> "$GITHUB_ENV"
+            SAFE_PKG=$(printf '%s' "$PACKAGE" | tr -c 'A-Za-z0-9._-' '-')
+            echo "ARTIFACT_NAME=Reqable-${SAFE_PKG}" >> "$GITHUB_ENV"
           else
             echo "::warning::aapt2 not found; skipping badging check."
           fi
@@ -907,7 +1180,7 @@ jobs:
             "$ZIPALIGN" -c 4 "$FINAL_APK" || echo "::warning::Final APK is not 4-byte zipaligned."
           fi
 
-          FINAL_APK="$FINAL_APK" PACKAGE="$PACKAGE" INJECT_FRIDA="$INJECT_FRIDA" python3 - << 'PYEOF'
+          FINAL_APK="$FINAL_APK" PACKAGE="$PACKAGE" INJECT_FRIDA="$INJECT_FRIDA" TARGET_ABI="$TARGET_ABI" python3 - << 'PYEOF'
           import os, sys, zipfile
 
           apk = os.environ["FINAL_APK"]
@@ -935,21 +1208,37 @@ jobs:
 
           size = os.path.getsize(apk)
           print(f"Final APK: {apk} ({size} bytes, {size / 1048576:.2f} MiB)")
+          orig = int(os.environ.get("ORIGINAL_SIZE") or 0)
+          def mib(n):
+              return f"{n / 1048576:.2f} MiB"
+          delta = f"{(size - orig) / orig * 100:+.1f}%" if orig else "n/a"
+          rows = [
+              ("Package", os.environ.get("PACKAGE", "unknown")),
+              ("Version", f"{os.environ.get('VERSION_NAME', 'unknown')} ({os.environ.get('VERSION_CODE', 'unknown')})"),
+              ("Original size", f"{orig} bytes ({mib(orig)})" if orig else "unknown"),
+              ("Final size", f"{size} bytes ({mib(size)}), {delta} vs original"),
+              ("Target ABI", os.environ.get("TARGET_ABI", "auto")),
+              ("ABIs kept", os.environ.get("ABIS_KEPT", "unknown")),
+              ("Frida Gadget ABIs", ", ".join(gadget_abis) if gadget_abis else "none"),
+              ("Network security config", os.environ.get("NSC_STATUS", "unknown")),
+              ("Language resources", os.environ.get("LANG_STATUS", "kept")),
+              ("Resource optimization", os.environ.get("OPTIMIZE_STATUS", "not requested")),
+              ("Final APK", os.path.basename(apk)),
+          ]
           summary = os.environ.get("GITHUB_STEP_SUMMARY")
           if summary:
               with open(summary, "a", encoding="utf-8") as fh:
-                  fh.write("## Reqable APK build\n\n")
-                  fh.write(f"- Package: `{os.environ.get('PACKAGE', 'unknown')}`\n")
-                  fh.write(f"- Final APK: `{os.path.basename(apk)}`\n")
-                  fh.write(f"- Size: {size} bytes ({size / 1048576:.2f} MiB)\n")
-                  fh.write(f"- Frida Gadget ABIs: {', '.join(gadget_abis) if gadget_abis else 'none'}\n")
+                  fh.write("## Reqable APK build\n\n| Item | Value |\n| --- | --- |\n")
+                  for k, v in rows:
+                      fh.write(f"| {k} | {v} |\n")
           PYEOF
           echo "Static verification passed for $PACKAGE."
 
       - name: Upload Final APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: Reqable-Ready-APK-Tigon
+          name: ${{ env.ARTIFACT_NAME }}
           path: output_signed/*.apk
           compression-level: 0
+          retention-days: 14
           if-no-files-found: error
