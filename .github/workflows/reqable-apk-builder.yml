@@ -54,10 +54,10 @@ on:
         type: boolean
         default: false
       aggressive_transport:
-        description: 'Aggressive TLS bypass (also disables Tigon Proof-of-Possession verification and hooks X509_verify_cert). Only enable if normal capture fails'
+        description: 'Aggressive TLS bypass (also disables Tigon Proof-of-Possession verification and hooks X509_verify_cert). Enable if graph.facebook.com / hatch-api.meta.ai stays CONNECT-only'
         required: true
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -91,7 +91,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: tools_cache
-          key: reqable-apk-tools-v11-${{ runner.os }}-frida
+          key: reqable-apk-tools-v12-${{ runner.os }}-frida
 
       - name: Install Tools
         run: |
@@ -668,7 +668,8 @@ jobs:
           cat > gadget_work/bypass.js << 'JSEOF'
           'use strict';
 
-          // Reqable bypass script for Muse / Tigon / OkHttp / Conscrypt / WebView.
+          // Reqable bypass script tailored for Meta/Tigon (graph.facebook.com, hatch-api.meta.ai),
+          // OkHttp, Conscrypt, and WebView.
           var PROXY_HOST = "__REQABLE_PROXY_HOST__";
           var PROXY_PORT = parseInt("__REQABLE_PROXY_PORT__", 10) || 0;
           var AGGRESSIVE = "__REQABLE_AGGRESSIVE__" === "true";
@@ -781,19 +782,28 @@ jobs:
           function hookTigon() {
             Java.perform(function () {
               if (!hookState.tigonHolder) {
-                try {
-                  var Holder = Java.use("com.crossapp.tigonhttp.TigonHttpClient$TigonHttpClientServiceHolder");
-                  Holder.initHybrid.overloads.forEach(function (ol) {
-                    ol.implementation = function () {
-                      patchConfig(arguments[0]);
-                      return ol.apply(this, arguments);
-                    };
-                  });
-                  hookState.tigonHolder = true;
-                  log("hook installed: TigonHttpClientServiceHolder.initHybrid");
-                } catch (e) {
-                  log("hook skipped (not present): TigonHttpClientServiceHolder.initHybrid");
-                }
+                var holderCandidates = [
+                  "com.crossapp.tigonhttp.TigonHttpClient$TigonHttpClientServiceHolder",
+                  "com.facebook.tigon.tigonmnet.TigonMNSServiceHolder",
+                  "com.facebook.tigon.TigonServiceHolder"
+                ];
+                holderCandidates.forEach(function (clsName) {
+                  try {
+                    var Holder = Java.use(clsName);
+                    if (Holder.initHybrid) {
+                      Holder.initHybrid.overloads.forEach(function (ol) {
+                        ol.implementation = function () {
+                          for (var i = 0; i < arguments.length; i++) {
+                            patchConfig(arguments[i]);
+                          }
+                          return ol.apply(this, arguments);
+                        };
+                      });
+                      hookState.tigonHolder = true;
+                      log("hook installed: " + clsName + ".initHybrid");
+                    }
+                  } catch (e) {}
+                });
               }
               if (!hookState.tigonSetters) {
                 try {
@@ -807,9 +817,7 @@ jobs:
                   }
                   hookState.tigonSetters = true;
                   log("hook installed: Tigon config setters");
-                } catch (e) {
-                  log("hook skipped (not present): Tigon config setters");
-                }
+                } catch (e) {}
               }
             });
             return hookState.tigonHolder;
@@ -818,18 +826,24 @@ jobs:
           function hookHucPinner() {
             if (hookState.hucPinner) return;
             Java.perform(function () {
-              try {
-                var Pinner = Java.use("com.facebook.tigon.tigonhuc.HucClient$CertificatePinner");
-                Pinner.checkCertificates.overloads.forEach(function (ol) {
-                  ol.implementation = function () {
-                    log("HucClient CertificatePinner.checkCertificates bypassed");
-                  };
-                });
-                hookState.hucPinner = true;
-                log("hook installed: HucClient CertificatePinner");
-              } catch (e) {
-                log("hook skipped (not present): HucClient CertificatePinner");
-              }
+              var pinnerClasses = [
+                "com.facebook.tigon.tigonhuc.HucClient$CertificatePinner",
+                "com.facebook.tigon.tigonmnet.TigonMNSConfig"
+              ];
+              pinnerClasses.forEach(function (clsName) {
+                try {
+                  var Pinner = Java.use(clsName);
+                  if (Pinner.checkCertificates) {
+                    Pinner.checkCertificates.overloads.forEach(function (ol) {
+                      ol.implementation = function () {
+                        log(clsName + ".checkCertificates bypassed");
+                      };
+                    });
+                    hookState.hucPinner = true;
+                    log("hook installed: " + clsName);
+                  }
+                } catch (e) {}
+              });
             });
           }
 
@@ -1080,11 +1094,8 @@ jobs:
               } catch (e) {}
 
               modules.forEach(function (m) {
-                var n = (m.name || "").toLowerCase();
-                if (n.indexOf("ssl") === -1 && n.indexOf("crypto") === -1 &&
-                    n.indexOf("cronet") === -1 && n.indexOf("flutter") === -1 &&
-                    n.indexOf("conscrypt") === -1 && n.indexOf("javacrypto") === -1 &&
-                    n.indexOf("tigon") === -1 && n.indexOf("boring") === -1) return;
+                var p = (m.path || "").toLowerCase();
+                if (p.indexOf("/system/") === 0 || p.indexOf("/apex/") === 0) return;
                 try {
                   var addr = Module.findExportByName(m.name, t.name);
                   if (addr) attachSymbol(addr, t.name, t.mode);
@@ -1095,7 +1106,7 @@ jobs:
 
           function hookNative() {
             hookNativeOnce();
-            [500, 1500, 3500, 8000].forEach(function (delay) {
+            [300, 1000, 2500, 5000, 10000].forEach(function (delay) {
               setTimeout(hookNativeOnce, delay);
             });
           }
@@ -1108,9 +1119,9 @@ jobs:
             hookHucPinner();
             hookTigon();
             if (!AGGRESSIVE) {
-              log("aggressive bypass off (PoP verification and native X509_verify_cert left as the app set them)");
+              log("aggressive bypass off");
             }
-            if ((!hookState.tigonHolder || !hookState.hucPinner) && attempts++ < 25) {
+            if ((!hookState.tigonHolder || !hookState.hucPinner) && attempts++ < 40) {
               setTimeout(main, 250);
             }
           }
