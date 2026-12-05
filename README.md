@@ -17,7 +17,9 @@ it as a build artifact. No emulator is used.
 | --- | --- | --- |
 | `app_identifier` | — | Package name (e.g. `com.example.app`), Google Drive link, or direct APK/XAPK/APKS link |
 | `bypass_ssl` | `true` | Patch the network security config to trust system + user CAs |
-| `inject_frida` | `true` | Inject Frida Gadget with the bypass script (Tigon, OkHttp, WebView, generic TLS) |
+| `inject_frida` | `true` | Inject Frida Gadget (as `libreqable_helper.so`) with the bypass script: Tigon, OkHttp, Cronet, WebView, Apache HttpClient, Netty, gRPC, TrustKit, generic Java TLS, and native BoringSSL/OpenSSL exported symbols |
+| `reqable_proxy_host` | *(empty)* | Optional Reqable proxy host/IP (e.g. `192.168.1.10`). Empty = off. Forces app traffic via this proxy; needs `inject_frida` |
+| `reqable_proxy_port` | *(empty)* | Reqable proxy port (e.g. `9000`); required when `reqable_proxy_host` is set |
 | `target_abi` | `auto` | `auto` keeps every native ABI in the APK (safest). `arm64-v8a` drops other ABIs for a much smaller APK (modern phones only) |
 | `remove_chinese_resources` | `false` | Remove Chinese (zh) language resources via a guarded apktool rebuild; if the rebuild fails, resources are kept |
 | `add_missing_network_security_config` | `true` | If the app has no network security config, add one via a guarded apktool rebuild; falls back to a warning |
@@ -37,7 +39,9 @@ and which patches were applied or skipped.
 | --- | --- | --- |
 | `app_identifier` | — | প্যাকেজ নাম, Google Drive লিংক, অথবা সরাসরি APK/XAPK/APKS লিংক |
 | `bypass_ssl` | `true` | User CA বিশ্বাস করতে network security config প্যাচ করা |
-| `inject_frida` | `true` | Frida Gadget ও bypass script ঢোকানো |
+| `inject_frida` | `true` | Frida Gadget (`libreqable_helper.so` নামে) ও bypass script ঢোকানো: Tigon, OkHttp, Cronet, WebView, Apache HttpClient, Netty, gRPC, TrustKit, generic Java TLS, native BoringSSL/OpenSSL |
+| `reqable_proxy_host` | *(খালি)* | ঐচ্ছিক Reqable proxy host/IP (যেমন `192.168.1.10`)। খালি = বন্ধ। অ্যাপের ট্র্যাফিক এই proxy দিয়ে পাঠাতে বাধ্য করে; `inject_frida` লাগবে |
+| `reqable_proxy_port` | *(খালি)* | Reqable proxy port (যেমন `9000`); host দিলে এটা আবশ্যক |
 | `target_abi` | `auto` | `auto` = সব ABI রাখা (নিরাপদ)। `arm64-v8a` = অন্য ABI বাদ দিয়ে APK অনেক ছোট করা (শুধু আধুনিক ফোনে চলবে) |
 | `remove_chinese_resources` | `false` | Chinese (zh) ভাষার resource সরানো; rebuild ব্যর্থ হলে resource থেকে যাবে |
 | `add_missing_network_security_config` | `true` | অ্যাপে network security config না থাকলে যোগ করা; ব্যর্থ হলে warning দেবে |
@@ -54,7 +58,15 @@ and which patches were applied or skipped.
 - If the app has no `networkSecurityConfig` and the guarded resource
   rebuild fails, the config is not added (a warning is shown); the Frida
   hooks still apply.
-- Native (non-Java) certificate pinning may still block capture; the
-  bypass script covers Tigon, OkHttp, WebView, and generic Java TLS.
+- Native certificate pinning may still block capture when BoringSSL is
+  statically linked without exported symbols (common in Flutter/Cronet
+  builds); the script hooks exported native symbols only, no fragile
+  byte-pattern scanning. / BoringSSL statically linked থাকলে ও exported
+  symbol না থাকলে native pinning capture আটকাতে পারে।
+- QUIC/HTTP3 and DNS-over-HTTPS are disabled where hookable (Cronet,
+  OkHttp) so traffic falls back to interceptable TCP/TLS; stacks that
+  cannot be hooked may still bypass Reqable.
+- Play Integrity / SafetyNet cannot be bypassed by this workflow; the
+  re-signed APK will fail those checks.
 - Patched APKs trust user CAs and cleartext traffic: use them only for
   testing your own apps, do not distribute them.
