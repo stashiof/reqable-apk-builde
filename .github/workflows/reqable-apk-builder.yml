@@ -1,15 +1,16 @@
 name: Reqable APK Builder
-run-name: "Reqable APK: ${{ inputs.app_identifier }}"
+run-name: "Reqable APK: ${{ inputs.app_identifier || 'Muse_19.0.0.11.147.apk' }}"
 
 on:
   workflow_dispatch:
     inputs:
       app_identifier:
-        description: 'Package name (com.example.app), Google Drive link, or direct APK/XAPK/APKS link'
-        required: true
+        description: 'Package name (com.example.app), Google Drive link, or direct APK/XAPK/APKS link (defaults to Muse_19.0.0.11.147.apk if left blank)'
+        required: false
         type: string
+        default: 'https://github.com/stashiof/Hackapk/releases/download/1/Muse_19.0.0.11.147.apk'
       bypass_ssl:
-        description: 'Trust Reqable/user CAs: patch network security config (adds one if missing, see below)'
+        description: 'Trust Reqable/user CAs: patch network security config (adds one if missing via guarded rebuild)'
         required: true
         type: boolean
         default: true
@@ -19,7 +20,7 @@ on:
         type: boolean
         default: true
       reqable_proxy_host:
-        description: 'Optional Reqable proxy host/IP (e.g. 192.168.1.10). Empty = off. Forces app traffic via this proxy (needs inject_frida)'
+        description: 'Optional Reqable proxy host/IP (e.g. 192.168.1.10). Empty = off. Routes HTTP(S) via this proxy (needs inject_frida)'
         required: false
         type: string
         default: ''
@@ -29,7 +30,7 @@ on:
         type: string
         default: ''
       target_abi:
-        description: 'Native libraries to keep. auto = keep all ABIs in the APK (safest). arm64-v8a = smallest for modern phones, drops other ABIs'
+        description: 'Native libraries to keep. auto = keep all ABIs in the APK. arm64-v8a = recommended for modern Android & Muse'
         required: true
         type: choice
         default: auto
@@ -38,22 +39,22 @@ on:
           - arm64-v8a
           - armeabi-v7a
       remove_chinese_resources:
-        description: 'Remove Chinese (zh) language resources via a guarded apktool rebuild (falls back to keeping them if rebuild fails)'
+        description: 'Remove Chinese (zh) language resources via a guarded apktool rebuild (falls back safely if rebuild fails)'
         required: true
         type: boolean
         default: false
       add_missing_network_security_config:
-        description: 'If the app has no networkSecurityConfig, add one via a guarded apktool rebuild (falls back to a warning if rebuild fails)'
+        description: 'If the app has no networkSecurityConfig, add one via a guarded apktool rebuild'
         required: true
         type: boolean
         default: true
       optimize_resources:
-        description: 'Run aapt2 optimize (resource dedupe/min-SDK filtering) before signing; falls back to unoptimized on failure'
+        description: 'Run aapt2 optimize before signing; falls back to unoptimized on failure'
         required: true
         type: boolean
         default: false
       aggressive_transport:
-        description: 'Aggressive transport forcing (disable QUIC/DoH, force Tigon HTTP/2, NoiseGate/Ohai off, native X509_verify_cert). Default OFF: these can break normal connectivity/voice. Only enable if Reqable capture fails without it'
+        description: 'Aggressive TLS bypass (also disables Tigon Proof-of-Possession verification and hooks X509_verify_cert). Only enable if normal capture fails'
         required: true
         type: boolean
         default: false
@@ -75,21 +76,22 @@ jobs:
       NSC_STATUS: not requested
       LANG_STATUS: kept
       OPTIMIZE_STATUS: not requested
+      DEFAULT_MUSE_URL: https://github.com/stashiof/Hackapk/releases/download/1/Muse_19.0.0.11.147.apk
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
       - name: Set up Java
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@v4
         with:
           distribution: 'zulu'
           java-version: '17'
 
       - name: Cache Build Tools
-        uses: actions/cache@v6
+        uses: actions/cache@v4
         with:
           path: tools_cache
-          key: reqable-apk-tools-v10-${{ runner.os }}-frida
+          key: reqable-apk-tools-v11-${{ runner.os }}-frida
 
       - name: Install Tools
         run: |
@@ -118,15 +120,18 @@ jobs:
 
       - name: Download & Merge APK
         env:
-          ID: ${{ github.event.inputs.app_identifier }}
+          RAW_ID: ${{ github.event.inputs.app_identifier }}
         run: |
           set -e
           rm -rf download_work base_app.apk split_bundle.apks
           mkdir -p download_work
           cd download_work
           SUCCESS=0
-          ID="$(printf '%s' "$ID" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-          test -n "$ID" || { echo "::error::app_identifier is empty."; exit 1; }
+          ID="$(printf '%s' "${RAW_ID:-}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          if [ -z "$ID" ]; then
+            ID="$DEFAULT_MUSE_URL"
+            echo "No app_identifier provided; using default Muse APK URL: $ID"
+          fi
 
           is_valid_zip() {
             local f="$1"
@@ -134,11 +139,11 @@ jobs:
           }
 
           if [[ "$ID" == http* ]] || [[ "$ID" == *"drive.google.com"* ]]; then
-            echo "Downloading from link..."
+            echo "Downloading from link: $ID"
             if [[ "$ID" == *"drive.google.com"* ]]; then
-              gdown --fuzzy "$ID" -O downloaded_file || { echo "::error::Google Drive download failed. Check the public sharing permission."; exit 1; }
+              gdown --fuzzy "$ID" -O downloaded_file || { echo "::error::Google Drive download failed. Check public sharing permission."; exit 1; }
             else
-              curl -fL -sS -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" --max-time 300 "$ID" -o downloaded_file || { echo "::error::Direct link download failed."; exit 1; }
+              curl -fL -sS -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" --retry 3 --retry-delay 2 --max-time 300 "$ID" -o downloaded_file || { echo "::error::Direct link download failed."; exit 1; }
             fi
             is_valid_zip downloaded_file || { echo "::error::Downloaded file is not a valid ZIP/APK."; exit 1; }
             SUCCESS=1
@@ -196,8 +201,6 @@ jobs:
           echo "base_app.apk is ready ($(du -h base_app.apk | cut -f1))."
           echo "ORIGINAL_SIZE=$(stat -c%s base_app.apk)" >> "$GITHUB_ENV"
 
-      # Drop native libs for ABIs the user did not select (size win) and
-      # strip leftover signature files. Default "auto" keeps every ABI.
       - name: Prune Native Libraries (ABI selection)
         env:
           TARGET_ABI: ${{ github.event.inputs.target_abi }}
@@ -240,7 +243,6 @@ jobs:
           PYEOF
           unzip -tqq base_app.apk
 
-      # Step 1: replace network_security_config in place
       - name: Patch Network Security Config (binary replace)
         if: ${{ github.event.inputs.bypass_ssl == 'true' }}
         run: |
@@ -309,11 +311,7 @@ jobs:
           m = re.search(r"networkSecurityConfig\(0x[0-9a-fA-F]+\)=@0x([0-9a-fA-F]+)", manifest)
           name_m = re.search(r"networkSecurityConfig\(0x[0-9a-fA-F]+\)=@xml/([^\s]+)", manifest)
           if not m and not name_m:
-              # Adding a config here would require editing the binary manifest
-              # and resources.arsc, which is not safe to half-do in this step.
-              # The Frida/Tigon hooks below still apply; make the gap explicit.
-              print("::warning::No networkSecurityConfig in the manifest; network security config was NOT patched. "
-                    "Apps relying only on the platform default may still reject the Reqable CA unless the Frida hooks cover their TLS stack.")
+              print("::warning::No networkSecurityConfig in the manifest; network security config was NOT patched yet.")
               summary("- Network security config: **not patched yet** (manifest has none; guarded add step may add one)")
               env = os.environ.get("GITHUB_ENV")
               if env:
@@ -369,12 +367,6 @@ jobs:
           fi
           rm -rf reqable_work
 
-      # Guarded resource rebuild: the only sound way to (a) add a missing
-      # networkSecurityConfig and (b) remove zh language resources is to
-      # decode resources with apktool, edit, and rebuild so resources.arsc
-      # stays consistent. Deleting res/values-zh* files alone would leave
-      # dangling arsc entries and can crash the app. Any failure here keeps
-      # the unmodified APK and only warns.
       - name: Resource Rebuild (add NSC / remove Chinese resources)
         if: ${{ github.event.inputs.remove_chinese_resources == 'true' || (github.event.inputs.bypass_ssl == 'true' && github.event.inputs.add_missing_network_security_config == 'true') }}
         env:
@@ -408,7 +400,6 @@ jobs:
               removed = []
               for d in sorted(glob.glob("dec_res/res/*")):
                   name = os.path.basename(d)
-                  # values-zh, values-zh-rCN, drawable-zh-..., values-b+zh+...
                   if re.search(r"(^|-)zh($|-|\+)", name) or "+zh" in name:
                       shutil.rmtree(d)
                       removed.append(name)
@@ -434,7 +425,6 @@ jobs:
                       '<application android:usesCleartextTraffic="true"', 1)
               text = text[:app_m.start()] + new_tag + text[app_m.end():]
               open(manifest_path, "w", encoding="utf-8").write(text)
-              print("Manifest: networkSecurityConfig + usesCleartextTraffic=true ensured.")
               os.makedirs("dec_res/res/xml", exist_ok=True)
               with open("dec_res/res/xml/network_security_config.xml", "w", encoding="utf-8") as fh:
                   fh.write('<?xml version="1.0" encoding="utf-8"?>\n'
@@ -489,11 +479,6 @@ jobs:
           rm -rf dec_res base_app_before_res.apk base_app_res.apk
           unzip -tqq base_app.apk
 
-
-      # If usesCleartextTraffic is explicitly false in the binary manifest,
-      # flip it to true (same AXML technique as extractNativeLibs below).
-      # Absent attribute is left alone: the network security config's
-      # cleartextTrafficPermitted governs in that case.
       - name: Force usesCleartextTraffic=true (AXML, if present)
         if: ${{ github.event.inputs.bypass_ssl == 'true' }}
         run: |
@@ -571,9 +556,7 @@ jobs:
           PYEOF
           unzip -tqq base_app.apk
 
-      # Step 2: inject Frida Gadget and the Tigon bypass script
-      # This is the step the Muse/Tigon app actually needs.
-      - name: Inject Frida Gadget + Tigon Bypass Script
+      - name: Inject Frida Gadget + Tigon / Reqable Bypass Script
         if: ${{ github.event.inputs.inject_frida == 'true' }}
         env:
           REQABLE_PROXY_HOST: ${{ github.event.inputs.reqable_proxy_host }}
@@ -581,7 +564,6 @@ jobs:
           REQABLE_AGGRESSIVE: ${{ github.event.inputs.aggressive_transport }}
         run: |
           set -e
-          # Validate optional Reqable proxy inputs (empty host = off).
           REQABLE_PROXY_HOST="$(printf '%s' "${REQABLE_PROXY_HOST:-}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
           REQABLE_PROXY_PORT="$(printf '%s' "${REQABLE_PROXY_PORT:-}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
           export REQABLE_PROXY_HOST REQABLE_PROXY_PORT
@@ -594,24 +576,22 @@ jobs:
               echo "::error::reqable_proxy_port must be a number 1-65535 when reqable_proxy_host is set."
               exit 1
             fi
-            echo "Reqable proxy forcing: $REQABLE_PROXY_HOST:$REQABLE_PROXY_PORT"
-            echo "PROXY_STATUS=forced via $REQABLE_PROXY_HOST:$REQABLE_PROXY_PORT" >> "$GITHUB_ENV"
+            echo "Reqable proxy forcing: $REQABLE_PROXY_HOST:$REQABLE_PROXY_PORT (HTTP/HTTPS only; non-HTTP schemes go direct)"
+            echo "PROXY_STATUS=forced via $REQABLE_PROXY_HOST:$REQABLE_PROXY_PORT (HTTP/HTTPS only)" >> "$GITHUB_ENV"
           elif [ -n "$REQABLE_PROXY_PORT" ]; then
             echo "::error::reqable_proxy_port was set without reqable_proxy_host."
             exit 1
           else
-            echo "Reqable proxy forcing: off (using system proxy / VPN as-is)"
-            echo "PROXY_STATUS=off" >> "$GITHUB_ENV"
+            echo "Reqable proxy forcing: off (using Reqable system proxy / VPN as-is)"
+            echo "PROXY_STATUS=off (Reqable system/VPN proxy)" >> "$GITHUB_ENV"
           fi
+
           if [ -z "${AAPT2:-}" ]; then
             AAPT2=$(find /usr/local/lib/android/sdk/build-tools -type f -name "aapt2" 2>/dev/null | sort -V | tail -n1)
             export AAPT2
           fi
           test -n "$AAPT2" || { echo "::error::aapt2 not found."; exit 1; }
 
-          # 1. Pick gadget ABIs from the APK's own native libraries.
-          # Injecting an arm gadget into an x86-only APK would crash at
-          # System.loadLibrary time, so fail clearly before patching.
           mapfile -t APK_ABIS < <(unzip -Z1 base_app.apk | awk -F/ '$1 == "lib" && NF > 2 && $2 != "" {print $2}' | LC_ALL=C sort -u)
           GADGET_ABIS=()
           for abi in "${APK_ABIS[@]}"; do
@@ -620,17 +600,16 @@ jobs:
             esac
           done
           if [ "${#APK_ABIS[@]}" -gt 0 ] && [ "${#GADGET_ABIS[@]}" -eq 0 ]; then
-            echo "::error::APK native ABIs (${APK_ABIS[*]}) are not supported by this workflow (arm64-v8a / armeabi-v7a only). Refusing to inject an incompatible Frida Gadget."
+            echo "::error::APK native ABIs (${APK_ABIS[*]}) are not supported by this workflow (arm64-v8a / armeabi-v7a only)."
             exit 1
           fi
           if [ "${#GADGET_ABIS[@]}" -eq 0 ]; then
-            echo "::warning::APK has no native libraries; injecting the arm64-v8a Frida Gadget (arm64 devices only)."
+            echo "::warning::APK has no native libraries; injecting arm64-v8a Frida Gadget."
             GADGET_ABIS=(arm64-v8a)
           fi
           echo "APK native ABIs: ${APK_ABIS[*]:-none}; gadget ABIs: ${GADGET_ABIS[*]}"
           export GADGET_ABIS_CSV="$(IFS=,; echo "${GADGET_ABIS[*]}")"
 
-          # 2. Download only the needed Frida Gadget ABIs and write configs
           FRIDA_VER="16.5.7"
           rm -rf gadget_work
           mkdir -p gadget_work
@@ -655,8 +634,6 @@ jobs:
           EOF
           done
 
-          # Strip gadget symbols if a strip tool is available (size).
-          # Search every place the runner may keep the NDK, then PATH.
           STRIP_BIN=""
           for root in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}" \
                       "${ANDROID_HOME:-}/ndk" "${ANDROID_SDK_ROOT:-}/ndk" \
@@ -688,27 +665,18 @@ jobs:
             echo "Gadget $ABI size: $BEFORE -> $AFTER bytes (strip tool: ${STRIP_BIN:-none found})"
           done
 
-          # 3. Tigon / Meta bypass script
           cat > gadget_work/bypass.js << 'JSEOF'
           'use strict';
 
-          // Reqable bypass script. Loaded by Frida Gadget (renamed libreqable_helper)
-          // from Application.attachBaseContext, before app network stacks initialise.
-          // Every hook is optional: a missing class/symbol is logged and skipped.
-          // Hooks install at most once; retries only redo the parts that failed.
-
+          // Reqable bypass script for Muse / Tigon / OkHttp / Conscrypt / WebView.
           var PROXY_HOST = "__REQABLE_PROXY_HOST__";
           var PROXY_PORT = parseInt("__REQABLE_PROXY_PORT__", 10) || 0;
-          // Default OFF. Aggressive transport forcing (QUIC/DoH off, Tigon
-          // HTTP/2 + NoiseGate/Ohai off, native X509_verify_cert) can break
-          // normal connectivity -- e.g. voice/realtime -- even when Reqable
-          // is not running, so it is opt-in via aggressive_transport.
           var AGGRESSIVE = "__REQABLE_AGGRESSIVE__" === "true";
 
-          // Conscrypt/X509TrustManagerExtensions List-returning overloads
-          // must get a java.util.List<X509Certificate>. Returning the raw
-          // X509Certificate[] argument (arguments[0]) is the wrong type and
-          // can fail every Java TLS handshake, so convert the chain.
+          function log(msg) {
+            try { console.log("[Reqable-Bypass] " + msg); } catch (e) {}
+          }
+
           function chainAsList(chain) {
             var ArrayList = Java.use("java.util.ArrayList");
             var list = ArrayList.$new();
@@ -721,25 +689,27 @@ jobs:
             }
             return list;
           }
+
           function returnsList(ol) {
             try {
               return !!(ol.returnType && ol.returnType.className === "java.util.List");
             } catch (e) { return false; }
           }
-          // void overloads return nothing; List overloads return the chain.
+
           function installChainHook(ol) {
             ol.implementation = function () {
-              if (returnsList(ol)) return chainAsList(arguments[0]);
-              return undefined;
+              try {
+                return ol.apply(this, arguments);
+              } catch (e) {
+                if (returnsList(ol)) return chainAsList(arguments[0]);
+                return undefined;
+              }
             };
           }
-
-          function log(msg) { console.log("[Reqable-Bypass] " + msg); }
 
           var hookState = {
             genericTrust: false,
             genericExtra: false,
-            transport: false,
             proxy: false,
             hucPinner: false,
             tigonHolder: false,
@@ -747,9 +717,9 @@ jobs:
           };
           var trustManagerClass = null;
           var hostnameVerifierClass = null;
+          var trustManagerIssuers = null;
           var nativeHookedAddrs = {};
 
-          // Run fn(); log installed/skipped under a stable name.
           function tryHook(name, fn) {
             try {
               fn();
@@ -764,38 +734,31 @@ jobs:
           function getTrustManager() {
             if (trustManagerClass) return trustManagerClass;
             var X509TM = Java.use("javax.net.ssl.X509TrustManager");
-            try {
-              trustManagerClass = Java.use("com.reqable.bypass.TrustManager");
-            } catch (e) {
-              trustManagerClass = Java.registerClass({
-                implements: [X509TM],
-                methods: {
-                  checkClientTrusted: function () {},
-                  checkServerTrusted: function () {},
-                  getAcceptedIssuers: function () {
-                    return Java.array("java.security.cert.X509Certificate", []);
-                  }
-                },
-                name: "com.reqable.bypass.TrustManager"
-              });
-            }
+            trustManagerClass = Java.registerClass({
+              implements: [X509TM],
+              methods: {
+                checkClientTrusted: function () {},
+                checkServerTrusted: function () {},
+                getAcceptedIssuers: function () {
+                  if (trustManagerIssuers) return trustManagerIssuers;
+                  return Java.array("java.security.cert.X509Certificate", []);
+                }
+              },
+              name: "com.reqable.bypass.TrustManager"
+            });
             return trustManagerClass;
           }
 
           function getHostnameVerifier() {
             if (hostnameVerifierClass) return hostnameVerifierClass;
             var HV = Java.use("javax.net.ssl.HostnameVerifier");
-            try {
-              hostnameVerifierClass = Java.use("com.reqable.bypass.HostnameVerifier");
-            } catch (e) {
-              hostnameVerifierClass = Java.registerClass({
-                implements: [HV],
-                methods: {
-                  verify: function () { return true; }
-                },
-                name: "com.reqable.bypass.HostnameVerifier"
-              });
-            }
+            hostnameVerifierClass = Java.registerClass({
+              implements: [HV],
+              methods: {
+                verify: function () { return true; }
+              },
+              name: "com.reqable.bypass.HostnameVerifier"
+            });
             return hostnameVerifierClass;
           }
 
@@ -806,21 +769,13 @@ jobs:
               InetSocketAddress.$new(PROXY_HOST, PROXY_PORT));
           }
 
-          // ---------- Tigon / Meta ----------
           function patchConfig(cfg) {
             if (!cfg) return;
-            // Always: only what Reqable capture needs.
             try { cfg.getDev().setTrustSandboxCertificates(true); } catch (e) {}
-            try { cfg.getTls().setEnableCertificateVerificationWithProofOfPossession(false); } catch (e) {}
             if (AGGRESSIVE) {
-              // Opt-in only: forcing HTTP/2 and disabling NoiseGate/Ohai can
-              // break voice/realtime and normal Tigon connectivity.
-              try { cfg.setForceHttp2(true); } catch (e) {}
-              try { cfg.setEnableNoiseGate(false); } catch (e) {}
-              try { cfg.getOhai().setEnabled(false); } catch (e) {}
+              try { cfg.getTls().setEnableCertificateVerificationWithProofOfPossession(false); } catch (e) {}
             }
-            log("TigonHttpClientConfig patched (trustSandbox + proof-of-possession off" +
-              (AGGRESSIVE ? ", forceHttp2, noise/ohai off" : "") + ")");
+            log("TigonHttpClientConfig patched (trustSandbox" + (AGGRESSIVE ? ", PoP off" : "") + ")");
           }
 
           function hookTigon() {
@@ -840,23 +795,15 @@ jobs:
                   log("hook skipped (not present): TigonHttpClientServiceHolder.initHybrid");
                 }
               }
-              // Force the flags even if something sets them back later. Call the
-              // original overload directly: this.<method> inside its own
-              // implementation would recurse infinitely.
               if (!hookState.tigonSetters) {
                 try {
                   var Dev = Java.use("com.crossapp.tigonhttp.TigonHttpClientConfig$Dev");
                   var setTrust = Dev.setTrustSandboxCertificates.overload("boolean");
                   setTrust.implementation = function () { return setTrust.call(this, true); };
-                  var Tls = Java.use("com.crossapp.tigonhttp.TigonHttpClientConfig$Tls");
-                  var setVerify = Tls.setEnableCertificateVerificationWithProofOfPossession.overload("boolean");
-                  setVerify.implementation = function () { return setVerify.call(this, false); };
                   if (AGGRESSIVE) {
-                    var Cfg = Java.use("com.crossapp.tigonhttp.TigonHttpClientConfig");
-                    var setHttp2 = Cfg.setForceHttp2.overload("boolean");
-                    setHttp2.implementation = function () { return setHttp2.call(this, true); };
-                    var setNoise = Cfg.setEnableNoiseGate.overload("boolean");
-                    setNoise.implementation = function () { return setNoise.call(this, false); };
+                    var Tls = Java.use("com.crossapp.tigonhttp.TigonHttpClientConfig$Tls");
+                    var setVerify = Tls.setEnableCertificateVerificationWithProofOfPossession.overload("boolean");
+                    setVerify.implementation = function () { return setVerify.call(this, false); };
                   }
                   hookState.tigonSetters = true;
                   log("hook installed: Tigon config setters");
@@ -886,22 +833,15 @@ jobs:
             });
           }
 
-          // ---------- Generic Java TLS ----------
           function hookGenericTrust() {
             if (hookState.genericTrust) return;
             hookState.genericTrust = true;
             Java.perform(function () {
               tryHook("Conscrypt TrustManagerImpl", function () {
                 var TMImpl = Java.use("com.android.org.conscrypt.TrustManagerImpl");
-                // checkTrustedRecursive returns List<X509Certificate>: return
-                // the actual chain, not an empty list (downstream hostname /
-                // pinning code may need the validated chain).
                 if (TMImpl.checkTrustedRecursive) {
                   TMImpl.checkTrustedRecursive.overloads.forEach(installChainHook);
                 }
-                // verifyChain / checkServerTrusted: some overloads are void,
-                // others return List<X509Certificate> while arguments[0] is
-                // an X509Certificate[] -- convert, never return the array.
                 ["verifyChain", "checkServerTrusted"].forEach(function (name) {
                   if (TMImpl[name]) {
                     TMImpl[name].overloads.forEach(installChainHook);
@@ -915,19 +855,29 @@ jobs:
               });
               tryHook("X509TrustManagerExtensions", function () {
                 var Ext = Java.use("android.net.http.X509TrustManagerExtensions");
-                // Returns List<X509Certificate>; arguments[0] is an array.
                 Ext.checkServerTrusted.overloads.forEach(installChainHook);
               });
               tryHook("SSLContext TrustManager", function () {
                 var SSLContext = Java.use("javax.net.ssl.SSLContext");
-                var tms = [getTrustManager().$new()];
+                var X509TM = Java.use("javax.net.ssl.X509TrustManager");
                 var initOverload = SSLContext.init.overload(
                   "[Ljavax.net.ssl.KeyManager;",
                   "[Ljavax.net.ssl.TrustManager;",
                   "java.security.SecureRandom"
                 );
                 initOverload.implementation = function (km, tm, sr) {
-                  return initOverload.call(this, km, tms, sr);
+                  if (tm) {
+                    try {
+                      for (var i = 0; i < tm.length; i++) {
+                        if (X509TM.class.isInstance(tm[i])) {
+                          var iss = tm[i].getAcceptedIssuers();
+                          if (iss) trustManagerIssuers = iss;
+                          break;
+                        }
+                      }
+                    } catch (e) {}
+                  }
+                  return initOverload.call(this, km, [getTrustManager().$new()], sr);
                 };
               });
               tryHook("HttpsURLConnection hostname verifier", function () {
@@ -943,7 +893,6 @@ jobs:
             });
           }
 
-          // ---------- Well-known pinning libraries ----------
           function hookGenericExtra() {
             if (hookState.genericExtra) return;
             hookState.genericExtra = true;
@@ -980,21 +929,6 @@ jobs:
                     };
                   });
                 }
-                if (AGGRESSIVE && Builder.sslSocketFactory) {
-                  // Opt-in only: swapping in a TrustManager that does not
-                  // match the app's SSLSocketFactory can break handshakes.
-                  // By default the generic Conscrypt/SSLContext hooks and
-                  // the network security config already trust the Reqable CA.
-                  var tm = getTrustManager().$new();
-                  Builder.sslSocketFactory.overloads.forEach(function (ol) {
-                    ol.implementation = function () {
-                      if (arguments.length >= 2) {
-                        return ol.call(this, arguments[0], tm);
-                      }
-                      return ol.apply(this, arguments);
-                    };
-                  });
-                }
               });
               tryHook("WebViewClient SSL error", function () {
                 var WVC = Java.use("android.webkit.WebViewClient");
@@ -1020,14 +954,6 @@ jobs:
                   ol.implementation = function () {};
                 });
               });
-              // NOTE: Netty SslContextBuilder.trustManager and gRPC builder
-              // sslSocketFactory/hostnameVerifier/sslContext hooks used to
-              // return `this` without applying anything. That silently
-              // discarded the app's own TLS configuration (custom trust
-              // managers / SSL contexts) and could break connectivity,
-              // without installing a permissive replacement -- so those
-              // no-op hooks are removed. Generic TLS hooks above still
-              // apply to stacks built on Conscrypt/SSLContext.
               tryHook("TrustKit", function () {
                 var TrustKit = Java.use("com.datatheorem.android.trustkit.TrustKit");
                 if (TrustKit.initializeWithNetworkSecurityConfiguration) {
@@ -1045,57 +971,6 @@ jobs:
             });
           }
 
-          // ---------- Force interceptable transport (no QUIC / DoH) ----------
-          function hookTransport() {
-            if (hookState.transport) return;
-            hookState.transport = true;
-            Java.perform(function () {
-              ["org.chromium.net.CronetEngine$Builder",
-               "org.chromium.net.ExperimentalCronetEngine$Builder"].forEach(function (cls) {
-                tryHook("Cronet QUIC/pins (" + cls + ")", function () {
-                  var Builder = Java.use(cls);
-                  if (Builder.enableQuic) {
-                    var enableQuic = Builder.enableQuic.overload("boolean");
-                    enableQuic.implementation = function () {
-                      return enableQuic.call(this, false);
-                    };
-                  }
-                  if (Builder.addPublicKeyPins) {
-                    Builder.addPublicKeyPins.overloads.forEach(function (ol) {
-                      ol.implementation = function () { return this; };
-                    });
-                  }
-                });
-              });
-              tryHook("OkHttp protocols (drop QUIC)", function () {
-                var Builder = Java.use("okhttp3.OkHttpClient$Builder");
-                var ArrayList = Java.use("java.util.ArrayList");
-                var protocols = Builder.protocols.overload("java.util.List");
-                protocols.implementation = function (list) {
-                  try {
-                    var filtered = ArrayList.$new();
-                    var it = list.iterator();
-                    while (it.hasNext()) {
-                      var p = it.next();
-                      if (p.toString() !== "QUIC") filtered.add(p);
-                    }
-                    if (!filtered.isEmpty()) return protocols.call(this, filtered);
-                  } catch (e) {}
-                  return protocols.call(this, list);
-                };
-              });
-              tryHook("OkHttp DNS-over-HTTPS (use system DNS)", function () {
-                var DohBuilder = Java.use("okhttp3.dns.DnsOverHttps$Builder");
-                var Dns = Java.use("okhttp3.Dns");
-                DohBuilder.build.implementation = function () {
-                  log("DnsOverHttps build replaced with system DNS");
-                  return Dns.SYSTEM.value;
-                };
-              });
-            });
-          }
-
-          // ---------- Optional Reqable proxy forcing ----------
           function hookProxy() {
             if (hookState.proxy) return;
             hookState.proxy = true;
@@ -1104,14 +979,18 @@ jobs:
               return;
             }
             Java.perform(function () {
-              tryHook("proxy system properties + ProxySelector", function () {
+              tryHook("proxy system properties + ProxySelector (HTTP/HTTPS only)", function () {
                 var System = Java.use("java.lang.System");
                 System.setProperty("http.proxyHost", PROXY_HOST);
                 System.setProperty("http.proxyPort", String(PROXY_PORT));
                 System.setProperty("https.proxyHost", PROXY_HOST);
                 System.setProperty("https.proxyPort", String(PROXY_PORT));
+
                 var ProxySelector = Java.use("java.net.ProxySelector");
+                var Proxy = Java.use("java.net.Proxy");
                 var ArrayList = Java.use("java.util.ArrayList");
+                var proxy = makeProxy();
+                var noProxy = Proxy.NO_PROXY.value;
                 var selectorClass;
                 try {
                   selectorClass = Java.use("com.reqable.bypass.ProxySelector");
@@ -1119,9 +998,17 @@ jobs:
                   selectorClass = Java.registerClass({
                     superClass: ProxySelector,
                     methods: {
-                      select: function () {
+                      select: function (uri) {
                         var list = ArrayList.$new();
-                        list.add(makeProxy());
+                        var isHttp = false;
+                        try {
+                          var scheme = uri.getScheme();
+                          if (scheme) {
+                            var s = String(scheme).toLowerCase();
+                            isHttp = (s === "http" || s === "https");
+                          }
+                        } catch (e2) {}
+                        list.add(isHttp ? proxy : noProxy);
                         return list;
                       },
                       connectFailed: function () {}
@@ -1141,17 +1028,38 @@ jobs:
                   });
                 }
                 if (Builder.proxySelector) {
-                  // Skip app-supplied selector so the forced default selector wins.
                   Builder.proxySelector.overloads.forEach(function (ol) {
                     ol.implementation = function () { return this; };
                   });
                 }
               });
-              log("proxy forcing on: " + PROXY_HOST + ":" + PROXY_PORT);
+              log("proxy forcing on (HTTP/HTTPS only): " + PROXY_HOST + ":" + PROXY_PORT);
             });
           }
 
-          // ---------- Native BoringSSL/OpenSSL (exported symbols only) ----------
+          function attachSymbol(addr, symName, mode) {
+            if (!addr || addr.isNull()) return;
+            var key = symName + "@" + addr.toString();
+            if (nativeHookedAddrs[key]) return;
+            nativeHookedAddrs[key] = true;
+            try {
+              Interceptor.attach(addr, {
+                onEnter: function (args) {
+                  if (mode === "verifySetter") {
+                    args[1] = ptr(0);
+                  }
+                },
+                onLeave: function (retval) {
+                  if (mode === "returnZero") retval.replace(0);
+                  else if (mode === "returnOne") retval.replace(1);
+                }
+              });
+              log("hook installed: native " + symName + " @ " + addr);
+            } catch (e) {
+              log("hook skipped (attach failed): native " + symName);
+            }
+          }
+
           function hookNativeOnce() {
             var targets = [
               { name: "SSL_CTX_set_verify", mode: "verifySetter" },
@@ -1160,74 +1068,49 @@ jobs:
               { name: "X509_STORE_CTX_get_error", mode: "returnZero" },
               { name: "SSL_verify_peer_cert", mode: "returnZero" }
             ];
-            // Forcing X509_verify_cert to success globally is opt-in only.
             if (AGGRESSIVE) targets.push({ name: "X509_verify_cert", mode: "returnOne" });
+
             var modules = [];
             try { modules = Process.enumerateModules(); } catch (e) {}
+
             targets.forEach(function (t) {
-              var addrs = [];
               try {
                 var globalAddr = Module.findExportByName(null, t.name);
-                if (globalAddr) addrs.push(globalAddr);
+                if (globalAddr) attachSymbol(globalAddr, t.name, t.mode);
               } catch (e) {}
+
               modules.forEach(function (m) {
-                var n = m.name.toLowerCase();
+                var n = (m.name || "").toLowerCase();
                 if (n.indexOf("ssl") === -1 && n.indexOf("crypto") === -1 &&
                     n.indexOf("cronet") === -1 && n.indexOf("flutter") === -1 &&
                     n.indexOf("conscrypt") === -1 && n.indexOf("javacrypto") === -1 &&
-                    n.indexOf("tigon") === -1) return;
+                    n.indexOf("tigon") === -1 && n.indexOf("boring") === -1) return;
                 try {
                   var addr = Module.findExportByName(m.name, t.name);
-                  if (addr) addrs.push(addr);
+                  if (addr) attachSymbol(addr, t.name, t.mode);
                 } catch (e) {}
-              });
-              addrs.forEach(function (addr) {
-                var key = t.name + "@" + addr.toString();
-                if (nativeHookedAddrs[key]) return;
-                nativeHookedAddrs[key] = true;
-                try {
-                  Interceptor.attach(addr, {
-                    onEnter: function (args) {
-                      if (t.mode === "verifySetter") {
-                        // SSL_VERIFY_NONE, no callback.
-                        args[1] = ptr(0);
-                        args[2] = ptr(0);
-                      }
-                    },
-                    onLeave: function (retval) {
-                      if (t.mode === "returnZero") retval.replace(0);
-                      else if (t.mode === "returnOne") retval.replace(1);
-                    }
-                  });
-                  log("hook installed: native " + t.name + " @ " + addr);
-                } catch (e) {
-                  log("hook skipped (attach failed): native " + t.name);
-                }
               });
             });
           }
 
           function hookNative() {
             hookNativeOnce();
-            // TLS libraries may load after attachBaseContext; retry a few times.
-            [1000, 3000, 8000].forEach(function (delay) {
+            [500, 1500, 3500, 8000].forEach(function (delay) {
               setTimeout(hookNativeOnce, delay);
             });
           }
 
-          // Install immediately: the gadget is loaded from
-          // Application.attachBaseContext, before network stacks initialise.
-          // Retry briefly only if Tigon/Huc classes are not visible yet.
           var attempts = 0;
           function main() {
             hookProxy();
             hookGenericTrust();
             hookGenericExtra();
-            if (AGGRESSIVE) hookTransport();
-            else log("aggressive transport forcing off (QUIC/DoH/Tigon flags left as the app set them)");
             hookHucPinner();
             hookTigon();
-            if ((!hookState.tigonHolder || !hookState.hucPinner) && attempts++ < 20) {
+            if (!AGGRESSIVE) {
+              log("aggressive bypass off (PoP verification and native X509_verify_cert left as the app set them)");
+            }
+            if ((!hookState.tigonHolder || !hookState.hucPinner) && attempts++ < 25) {
               setTimeout(main, 250);
             }
           }
@@ -1235,8 +1118,6 @@ jobs:
           hookNative();
           JSEOF
 
-          # Bake validated proxy inputs into the script (charset already
-          # restricted above, so plain substitution is safe).
           python3 - << 'PYEOF'
           import os
           src = open("gadget_work/bypass.js", encoding="utf-8").read()
@@ -1244,7 +1125,7 @@ jobs:
           src = src.replace("__REQABLE_PROXY_PORT__", os.environ.get("REQABLE_PROXY_PORT", ""))
           aggressive = "true" if os.environ.get("REQABLE_AGGRESSIVE", "").strip().lower() == "true" else "false"
           src = src.replace("__REQABLE_AGGRESSIVE__", aggressive)
-          print("Aggressive transport forcing:", aggressive)
+          print("Aggressive bypass:", aggressive)
           open("gadget_work/bypass.js", "w", encoding="utf-8").write(src)
           print("Proxy values baked into bypass script.")
           PYEOF
@@ -1253,19 +1134,14 @@ jobs:
             cp gadget_work/bypass.js "gadget_work/${ABI}/libreqable_helper.script.so"
           done
 
-          # 4. Decompile with apktool, patch smali, copy the gadget
-          # APKEditor is a resources editor and does not produce apktool-style
-          # dec/smali* directories, so use apktool for the smali patch.
           rm -rf dec
           java -Xmx5g -jar tools_cache/apktool.jar d --no-res -f base_app.apk -o dec
 
           python3 - << 'PYEOF'
           import os, re, shutil, subprocess, sys, glob
 
-          # Find the launcher activity
           aapt2 = os.environ.get("AAPT2")
           if not aapt2:
-              # fallback: find aapt2
               aapt2 = subprocess.run(
                   "find /usr/local/lib/android/sdk/build-tools -name aapt2 | sort -V | tail -n1",
                   shell=True, capture_output=True, text=True
@@ -1276,7 +1152,6 @@ jobs:
               capture_output=True, text=True
           ).stdout
 
-          # aapt2 dump badging is the reliable source for package + launcher
           badging = subprocess.run(
               [aapt2, "dump", "badging", "base_app.apk"],
               capture_output=True, text=True
@@ -1294,7 +1169,6 @@ jobs:
               print("Launcher activity:", launcher)
 
           def resolve_class(name):
-              # Manifest names may be relative to the package: ".MyApp" or "MyApp".
               if not name:
                   return None
               if name.startswith("."):
@@ -1304,15 +1178,11 @@ jobs:
               return name
 
           def parse_application_class(xmltree):
-              # Direct attributes of <application> come before its first child
-              # element in aapt2 xmltree output. Stop there so an Activity's
-              # android:name is never mistaken for the Application class.
               lines = xmltree.splitlines()
               for i, line in enumerate(lines):
                   am = re.match(r"^(\s*)E: application\b", line)
                   if not am:
                       continue
-                  app_indent = len(am.group(1))
                   for child in lines[i + 1:]:
                       cm = re.match(r"^(\s*)E: ", child)
                       if cm:
@@ -1323,9 +1193,6 @@ jobs:
                   return None
               return None
 
-          # Prefer the Application class: loading the gadget in
-          # attachBaseContext happens before Tigon/network init, whereas
-          # launcher Activity.onCreate is far too late (hooks miss init).
           app_class = resolve_class(parse_application_class(manifest))
           launcher = resolve_class(launcher)
           target_class = app_class or launcher
@@ -1335,17 +1202,16 @@ jobs:
               print("::error:: Could not find an Application class or launcher activity; cannot inject Frida.")
               sys.exit(1)
 
-          # Find the matching smali under dec/ (dec/smali, dec/smali_classes2, ...)
           target_rel = target_class.replace(".", "/") + ".smali"
           smali_dirs = sorted(d for d in glob.glob("dec/smali*") if os.path.isdir(d))
           target_smali = None
-          # 1) exact path under a smali root
+
           for sd in smali_dirs:
               candidate = os.path.join(sd, target_rel)
               if os.path.exists(candidate):
                   target_smali = candidate
                   break
-          # 2) recursive suffix match anywhere under dec/
+
           if not target_smali:
               suffix = "/" + target_rel
               for root, _, files in os.walk("dec"):
@@ -1356,7 +1222,7 @@ jobs:
                           break
                   if target_smali:
                       break
-          # 3) fallback: any Activity subclass (superclass name contains Activity)
+
           if not target_smali:
               pkg_prefix = "/".join((target_class or package or "").split(".")[:2]) + "/"
               super_re = re.compile(r"^\.super\s+L[^;\s]*Activity;", re.M)
@@ -1383,10 +1249,6 @@ jobs:
                   print("Fallback launcher smali:", target_smali)
 
           if not target_smali:
-              print("dec top-level:", sorted(os.listdir("dec")) if os.path.isdir("dec") else "<missing>")
-              print("smali dirs:", smali_dirs)
-              for sd in smali_dirs:
-                  print(sd, "entries:", sorted(os.listdir(sd))[:20])
               print("::error:: Could not find a launcher/Activity smali file to inject into.")
               sys.exit(1)
 
@@ -1399,8 +1261,6 @@ jobs:
           )
 
           def patch_method(text, name, sig):
-              # Insert loadLibrary at the start of name+sig, handling
-              # .locals/.registers and leading .param/.annotation blocks.
               lines = text.splitlines(True)
               for i, line in enumerate(lines):
                   if line.startswith(".method") and (name + sig) in line:
@@ -1426,7 +1286,6 @@ jobs:
                               if kind == "locals" and n < 1:
                                   lines[j] = lines[j].replace(".locals %d" % n, ".locals 1")
                               elif kind == "registers" and n < 3:
-                                  # p0=this, p1=arg, need v0 as a separate register
                                   lines[j] = lines[j].replace(".registers %d" % n, ".registers 3")
                               insert_at = j + 1
                               continue
@@ -1456,8 +1315,6 @@ jobs:
                       text = patched
                       print("loadLibrary(\"reqable_helper\") inserted in onCreate")
                   else:
-                      # Neither method exists: create attachBaseContext that
-                      # loads the gadget and delegates to the superclass.
                       sm = re.search(r"^\.super\s+(L[^;\s]+;)", text, re.M)
                       if not sm:
                           print("::error:: Target class has no .super; cannot create the injection method.")
@@ -1475,13 +1332,10 @@ jobs:
                       print("Created attachBaseContext with loadLibrary(\"reqable_helper\")")
           open(target_smali, "w", encoding="utf-8").write(text)
 
-          # Copy gadget files to dec/lib/<abi>/ for the ABIs chosen and
-          # validated against the APK's native ABIs in the shell step.
           _abis = [a for a in os.environ.get("GADGET_ABIS_CSV", "").split(",") if a]
           if not _abis:
               print("::error::GADGET_ABIS_CSV is empty; cannot copy Frida Gadget.")
               sys.exit(1)
-          print("Gadget ABIs:", _abis)
           for abi in _abis:
               src_dir = f"gadget_work/{abi}"
               if not os.path.isdir(src_dir):
@@ -1493,28 +1347,21 @@ jobs:
                   shutil.copy2(os.path.join(src_dir, fn), os.path.join(dst_dir, fn))
               print(f"Copied gadget for {abi}")
 
-          # Native libs may be DEFLATE-compressed in the APK: the
-          # extractNativeLibs=true step below forces extraction at
-          # install time, so System.loadLibrary and the gadget
-          # config/script still work, and the APK stays much smaller
-          # than storing every .so uncompressed. Remove 'so' from
-          # apktool's doNotCompress list if the original APK had it.
           yml_path = os.path.join("dec", "apktool.yml")
           if os.path.exists(yml_path):
               yml = open(yml_path, encoding="utf-8").read()
               new_yml = re.sub(r"^\s*-\s*so\s*\n", "", yml, flags=re.M)
               if new_yml != yml:
                   open(yml_path, "w", encoding="utf-8").write(new_yml)
-                  print("apktool.yml: removed 'so' from doNotCompress (libs will be compressed; extractNativeLibs=true)")
+                  print("apktool.yml: removed 'so' from doNotCompress")
           PYEOF
 
-          # 5. Rebuild the APK
           rm -f base_app_frida.apk
           java -Xmx5g -jar tools_cache/apktool.jar b dec -o base_app_frida.apk
           unzip -tqq base_app_frida.apk
           mv base_app_frida.apk base_app.apk
           rm -rf dec gadget_work
-          echo "Frida Gadget and the Tigon bypass script were injected."
+          echo "Frida Gadget and the bypass script were injected."
 
       - name: Force extractNativeLibs=true (so gadget config/script extract)
         if: ${{ github.event.inputs.inject_frida == 'true' }}
@@ -1523,16 +1370,12 @@ jobs:
           python3 - << 'PYEOF'
           import struct, sys, zipfile, shutil
 
-          # Minimal binary-XML (AXML) patcher: find the application
-          # element's extractNativeLibs attribute and set it to true.
-          # No resource recompile, everything else stays byte-identical.
           with zipfile.ZipFile("base_app.apk") as z:
               axml = bytearray(z.read("AndroidManifest.xml"))
 
           def u16(b, o): return struct.unpack_from("<H", b, o)[0]
           def u32(b, o): return struct.unpack_from("<I", b, o)[0]
 
-          # string pool
           if u16(axml, 0) != 0x0003:
               print("::error::AndroidManifest.xml is not binary XML (AXML).")
               sys.exit(1)
@@ -1542,7 +1385,7 @@ jobs:
               ctype, hsize, size = u16(axml, off), u16(axml, off+2), u32(axml, off+4)
               if size <= 0:
                   break
-              if ctype == 0x0001:  # string pool
+              if ctype == 0x0001:
                   count, flags = u32(axml, off+8), u32(axml, off+16)
                   starts = u32(axml, off+20)
                   utf8 = bool(flags & (1 << 8))
@@ -1565,45 +1408,48 @@ jobs:
           if not strings:
               print("::error::No string pool in AndroidManifest.xml.")
               sys.exit(1)
+          extract_ok = False
           if "extractNativeLibs" not in strings:
-              # Absent attribute means Android defaults extractNativeLibs
-              # to true, which is what the gadget needs. Nothing to patch.
               print("extractNativeLibs not present in manifest; Android defaults it to true, skipping.")
-              sys.exit(0)
-          target = strings.index("extractNativeLibs")
-
-          patched = 0
-          off = u16(axml, 2)
-          while off < len(axml):
-              ctype, hsize, size = u16(axml, off), u16(axml, off+2), u32(axml, off+4)
-              if size <= 0: break
-              if ctype == 0x0102:  # start element
-                  attr_start = u16(axml, off+24)
-                  attr_count = u16(axml, off+28)
-                  for i in range(attr_count):
-                      a = off + 16 + attr_start + 20*i
-                      name_idx = u32(axml, a+4)
-                      if name_idx == target:
-                          # Res_value at a+12: size(2) res0(1) dataType(1) data(4)
-                          struct.pack_into("<B", axml, a+15, 0x12)   # TYPE_INT_BOOLEAN
-                          struct.pack_into("<I", axml, a+16, 0xFFFFFFFF)  # true
-                          patched += 1
-              off += size
-          print("extractNativeLibs attributes patched:", patched)
-          if patched == 0:
-              print("extractNativeLibs not set on the application element; Android defaults it to true, skipping.")
-              sys.exit(0)
-
-          with zipfile.ZipFile("base_app.apk") as zin, \
-               zipfile.ZipFile("base_app_extract.apk", "w") as zout:
-              for item in zin.infolist():
-                  data = bytes(axml) if item.filename == "AndroidManifest.xml" else zin.read(item.filename)
-                  info = zipfile.ZipInfo(item.filename, date_time=item.date_time)
-                  info.compress_type = item.compress_type
-                  info.external_attr = item.external_attr
-                  zout.writestr(info, data)
-          shutil.move("base_app_extract.apk", "base_app.apk")
-          print("extractNativeLibs=true")
+              extract_ok = True
+          else:
+              target = strings.index("extractNativeLibs")
+              patched = 0
+              off = u16(axml, 2)
+              while off < len(axml):
+                  ctype, hsize, size = u16(axml, off), u16(axml, off+2), u32(axml, off+4)
+                  if size <= 0: break
+                  if ctype == 0x0102:
+                      attr_start = u16(axml, off+24)
+                      attr_count = u16(axml, off+28)
+                      for i in range(attr_count):
+                          a = off + 16 + attr_start + 20*i
+                          name_idx = u32(axml, a+4)
+                          if name_idx == target:
+                              struct.pack_into("<B", axml, a+15, 0x12)
+                              struct.pack_into("<I", axml, a+16, 0xFFFFFFFF)
+                              patched += 1
+                  off += size
+              print("extractNativeLibs attributes patched:", patched)
+              if patched == 0:
+                  print("extractNativeLibs not set on application element; Android defaults it to true, skipping.")
+                  extract_ok = True
+              else:
+                  with zipfile.ZipFile("base_app.apk") as zin, \
+                       zipfile.ZipFile("base_app_extract.apk", "w") as zout:
+                      for item in zin.infolist():
+                          data = bytes(axml) if item.filename == "AndroidManifest.xml" else zin.read(item.filename)
+                          info = zipfile.ZipInfo(item.filename, date_time=item.date_time)
+                          info.compress_type = item.compress_type
+                          info.external_attr = item.external_attr
+                          zout.writestr(info, data)
+                  shutil.move("base_app_extract.apk", "base_app.apk")
+                  print("extractNativeLibs=true")
+                  extract_ok = True
+          env = os.environ.get("GITHUB_ENV")
+          if env and extract_ok:
+              with open(env, "a", encoding="utf-8") as fh:
+                  fh.write("EXTRACT_NATIVE_LIBS=1\n")
           PYEOF
           unzip -tqq base_app.apk
 
@@ -1627,15 +1473,6 @@ jobs:
             echo "OPTIMIZE_STATUS=failed, kept unoptimized" >> "$GITHUB_ENV"
           fi
 
-
-      # Recompress entries the rebuild steps may have stored uncompressed
-      # (apktool doNotCompress, aapt2 optimize). Native libs are only
-      # compressed when Frida injection forced extractNativeLibs=true
-      # (installer extracts them, loadLibrary/gadget config still work);
-      # otherwise their original storage is kept, since an
-      # extractNativeLibs=false app needs stored, page-aligned libs.
-      # resources.arsc stays STORED (required for targetSdk 30+), and
-      # already-compressed media keeps its original storage.
       - name: Recompress APK (size)
         env:
           INJECT_FRIDA: ${{ github.event.inputs.inject_frida }}
@@ -1645,6 +1482,8 @@ jobs:
           import os, shutil, zipfile
 
           inject = os.environ.get("INJECT_FRIDA") == "true"
+          extract_ok = os.environ.get("EXTRACT_NATIVE_LIBS") == "1"
+          compress_so = inject and extract_ok
           media_ext = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp3",
                        ".mp4", ".m4a", ".ogg", ".opus", ".webm", ".zip",
                        ".gz", ".xz", ".7z", ".woff", ".woff2")
@@ -1663,7 +1502,7 @@ jobs:
                   if name == "resources.arsc" or name.lower().endswith(media_ext):
                       ctype = item.compress_type
                   elif name.startswith("lib/") and name.endswith(".so"):
-                      ctype = zipfile.ZIP_DEFLATED if inject else item.compress_type
+                      ctype = zipfile.ZIP_DEFLATED if compress_so else item.compress_type
                   else:
                       ctype = zipfile.ZIP_DEFLATED
                   if ctype == zipfile.ZIP_STORED:
@@ -1677,7 +1516,7 @@ jobs:
           after = os.path.getsize("base_app_recompressed.apk")
           print(f"Recompress: APK {before} -> {after} bytes; "
                 f"stored-uncompressed payload {stored_before} -> {stored_after} bytes "
-                f"(native libs compressed: {inject})")
+                f"(native libs compressed: {compress_so}; extractNativeLibs confirmed: {extract_ok})")
           if after < before:
               shutil.move("base_app_recompressed.apk", "base_app.apk")
           else:
@@ -1686,8 +1525,6 @@ jobs:
           PYEOF
           unzip -tqq base_app.apk
 
-      # Align before signing: the zip rewrites above can break stored-file
-      # alignment, and aligning after signing would invalidate the signature.
       - name: Zipalign APK
         run: |
           set -e
@@ -1725,8 +1562,6 @@ jobs:
           java -Xmx2g -jar tools_cache/uber-apk-signer.jar -a "$FINAL_APK" --onlyVerify
           echo "Signature verification passed."
 
-      # Static post-build checks only (no emulator): badging parses, the
-      # gadget/config/script are really inside, and the size is reported.
       - name: Verify Final APK (static checks)
         env:
           INJECT_FRIDA: ${{ github.event.inputs.inject_frida }}
@@ -1839,7 +1674,7 @@ jobs:
           echo "Static verification passed for $PACKAGE."
 
       - name: Upload Final APK
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ARTIFACT_NAME }}
           path: output_signed/*.apk
