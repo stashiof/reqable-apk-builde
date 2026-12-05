@@ -649,20 +649,38 @@ jobs:
           EOF
           done
 
-          # Strip gadget debug symbols if a strip tool is available (size).
-          STRIP_BIN=$(find /usr/local/lib/android/sdk/ndk -path "*llvm-strip" -type f 2>/dev/null | sort -V | tail -n1)
-          if [ -z "$STRIP_BIN" ] && command -v llvm-strip >/dev/null 2>&1; then
-            STRIP_BIN=$(command -v llvm-strip)
+          # Strip gadget symbols if a strip tool is available (size).
+          # Search every place the runner may keep the NDK, then PATH.
+          STRIP_BIN=""
+          for root in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}" \
+                      "${ANDROID_HOME:-}/ndk" "${ANDROID_SDK_ROOT:-}/ndk" \
+                      /usr/local/lib/android/sdk/ndk /opt/android-sdk/ndk \
+                      /usr/lib/android-sdk/ndk; do
+            if [ -n "$root" ] && [ -d "$root" ]; then
+              STRIP_BIN=$(find "$root" -name "llvm-strip" -type f 2>/dev/null | sort -V | tail -n1)
+              [ -n "$STRIP_BIN" ] && break
+            fi
+          done
+          if [ -z "$STRIP_BIN" ]; then
+            STRIP_BIN=$(command -v llvm-strip || compgen -c | grep -E '^llvm-strip-[0-9]+$' | sort -V | tail -n1 || true)
           fi
-          if [ -n "$STRIP_BIN" ]; then
-            for ABI in "${GADGET_ABIS[@]}"; do
-              "$STRIP_BIN" --strip-debug "gadget_work/${ABI}/libreqable_helper.so" || echo "::warning::Could not strip gadget for $ABI; keeping it as-is."
-              test -s "gadget_work/${ABI}/libreqable_helper.so"
-            done
-            echo "Frida Gadget debug symbols stripped with $STRIP_BIN"
-          else
-            echo "No llvm-strip found; gadget kept unstripped."
-          fi
+          for ABI in "${GADGET_ABIS[@]}"; do
+            GADGET_SO="gadget_work/${ABI}/libreqable_helper.so"
+            BEFORE=$(stat -c%s "$GADGET_SO")
+            if [ -n "$STRIP_BIN" ]; then
+              cp "$GADGET_SO" "$GADGET_SO.bak"
+              if "$STRIP_BIN" --strip-all "$GADGET_SO" \
+                 && [ "$(head -c4 "$GADGET_SO" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ] \
+                 && [ "$(stat -c%s "$GADGET_SO")" -gt 1048576 ]; then
+                rm -f "$GADGET_SO.bak"
+              else
+                echo "::warning::Strip failed or corrupted gadget for $ABI; restoring unstripped copy."
+                mv "$GADGET_SO.bak" "$GADGET_SO"
+              fi
+            fi
+            AFTER=$(stat -c%s "$GADGET_SO")
+            echo "Gadget $ABI size: $BEFORE -> $AFTER bytes (strip tool: ${STRIP_BIN:-none found})"
+          done
 
           # 3. Tigon / Meta bypass script
           cat > gadget_work/bypass.js << 'JSEOF'
@@ -1434,15 +1452,19 @@ jobs:
                   shutil.copy2(os.path.join(src_dir, fn), os.path.join(dst_dir, fn))
               print(f"Copied gadget for {abi}")
 
-          # Keep native libs stored uncompressed so System.loadLibrary works
-          # even when the app sets extractNativeLibs=false.
+          # Native libs may be DEFLATE-compressed in the APK: the
+          # extractNativeLibs=true step below forces extraction at
+          # install time, so System.loadLibrary and the gadget
+          # config/script still work, and the APK stays much smaller
+          # than storing every .so uncompressed. Remove 'so' from
+          # apktool's doNotCompress list if the original APK had it.
           yml_path = os.path.join("dec", "apktool.yml")
           if os.path.exists(yml_path):
               yml = open(yml_path, encoding="utf-8").read()
-              if re.search(r"^doNotCompress:\s*$", yml, re.M) and not re.search(r"^\s*-\s*so\s*$", yml, re.M):
-                  yml = re.sub(r"^(doNotCompress:\s*\n)", r"\g<1>- so\n", yml, count=1, flags=re.M)
-                  open(yml_path, "w", encoding="utf-8").write(yml)
-                  print("apktool.yml: added 'so' to doNotCompress")
+              new_yml = re.sub(r"^\s*-\s*so\s*\n", "", yml, flags=re.M)
+              if new_yml != yml:
+                  open(yml_path, "w", encoding="utf-8").write(new_yml)
+                  print("apktool.yml: removed 'so' from doNotCompress (libs will be compressed; extractNativeLibs=true)")
           PYEOF
 
           # 5. Rebuild the APK
@@ -1565,6 +1587,64 @@ jobs:
           fi
 
 
+      # Recompress entries the rebuild steps may have stored uncompressed
+      # (apktool doNotCompress, aapt2 optimize). Native libs are only
+      # compressed when Frida injection forced extractNativeLibs=true
+      # (installer extracts them, loadLibrary/gadget config still work);
+      # otherwise their original storage is kept, since an
+      # extractNativeLibs=false app needs stored, page-aligned libs.
+      # resources.arsc stays STORED (required for targetSdk 30+), and
+      # already-compressed media keeps its original storage.
+      - name: Recompress APK (size)
+        env:
+          INJECT_FRIDA: ${{ github.event.inputs.inject_frida }}
+        run: |
+          set -e
+          INJECT_FRIDA="$INJECT_FRIDA" python3 - << 'PYEOF'
+          import os, shutil, zipfile
+
+          inject = os.environ.get("INJECT_FRIDA") == "true"
+          media_ext = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp3",
+                       ".mp4", ".m4a", ".ogg", ".opus", ".webm", ".zip",
+                       ".gz", ".xz", ".7z", ".woff", ".woff2")
+          before = os.path.getsize("base_app.apk")
+          stored_before = stored_after = 0
+          with zipfile.ZipFile("base_app.apk") as zin, \
+               zipfile.ZipFile("base_app_recompressed.apk", "w",
+                               compression=zipfile.ZIP_DEFLATED,
+                               compresslevel=9) as zout:
+              for item in zin.infolist():
+                  name = item.filename
+                  if item.compress_type == zipfile.ZIP_STORED:
+                      stored_before += item.file_size
+                  if name.endswith("/"):
+                      continue
+                  if name == "resources.arsc" or name.lower().endswith(media_ext):
+                      ctype = item.compress_type
+                  elif name.startswith("lib/") and name.endswith(".so"):
+                      ctype = zipfile.ZIP_DEFLATED if inject else item.compress_type
+                  else:
+                      ctype = zipfile.ZIP_DEFLATED
+                  if ctype == zipfile.ZIP_STORED:
+                      stored_after += item.file_size
+                  info = zipfile.ZipInfo(name, date_time=item.date_time)
+                  info.compress_type = ctype
+                  info.external_attr = item.external_attr
+                  info.create_system = item.create_system
+                  zout.writestr(info, zin.read(name),
+                                compress_type=ctype, compresslevel=9)
+          after = os.path.getsize("base_app_recompressed.apk")
+          print(f"Recompress: APK {before} -> {after} bytes; "
+                f"stored-uncompressed payload {stored_before} -> {stored_after} bytes "
+                f"(native libs compressed: {inject})")
+          if after < before:
+              shutil.move("base_app_recompressed.apk", "base_app.apk")
+          else:
+              os.remove("base_app_recompressed.apk")
+              print("Recompression did not shrink the APK; keeping original.")
+          PYEOF
+          unzip -tqq base_app.apk
+
       # Align before signing: the zip rewrites above can break stored-file
       # alignment, and aligning after signing would invalidate the signature.
       - name: Zipalign APK
@@ -1664,6 +1744,27 @@ jobs:
               else:
                   print("Frida injection disabled; gadget check skipped.")
 
+          with zipfile.ZipFile(apk) as z:
+              infos = z.infolist()
+          def entry_sizes(pred):
+              sel = [i for i in infos if pred(i.filename)]
+              return (sum(i.file_size for i in sel),
+                      sum(i.compress_size for i in sel))
+          g_raw, g_zip = entry_sizes(
+              lambda n: n.startswith("lib/") and "/libreqable_helper" in n)
+          l_raw, l_zip = entry_sizes(
+              lambda n: n.startswith("lib/") and n.endswith(".so"))
+          stored_raw = sum(i.file_size for i in infos
+                           if i.compress_type == zipfile.ZIP_STORED)
+          def mib2(n):
+              return f"{n / 1048576:.2f} MiB"
+          gadget_size = f"{g_zip} bytes in APK ({mib2(g_zip)}), {g_raw} bytes uncompressed"
+          lib_size = f"{l_zip} bytes ({mib2(l_zip)}), {l_raw} bytes uncompressed"
+          stored_size = f"{stored_raw} bytes ({mib2(stored_raw)})"
+          print("Size breakdown: gadget", gadget_size)
+          print("Size breakdown: native libs", lib_size)
+          print("Size breakdown: stored payload", stored_size)
+
           size = os.path.getsize(apk)
           print(f"Final APK: {apk} ({size} bytes, {size / 1048576:.2f} MiB)")
           orig = int(os.environ.get("ORIGINAL_SIZE") or 0)
@@ -1678,6 +1779,9 @@ jobs:
               ("Target ABI", os.environ.get("TARGET_ABI", "auto")),
               ("ABIs kept", os.environ.get("ABIS_KEPT", "unknown")),
               ("Frida Gadget ABIs", ", ".join(gadget_abis) if gadget_abis else "none"),
+              ("Gadget size in APK", gadget_size),
+              ("Native libs in APK (compressed)", lib_size),
+              ("Stored uncompressed payload", stored_size),
               ("Network security config", os.environ.get("NSC_STATUS", "unknown")),
               ("Language resources", os.environ.get("LANG_STATUS", "kept")),
               ("Resource optimization", os.environ.get("OPTIMIZE_STATUS", "not requested")),
