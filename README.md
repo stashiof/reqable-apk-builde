@@ -1,5 +1,60 @@
 # Reqable APK Builder
 
-GitHub Actions workflow that downloads an APK (by package name or direct/Google Drive link), patches its existing network security config to trust user CAs for Reqable capture, signs it, and uploads it as a build artifact.
+GitHub Actions workflow that downloads an APK, patches it so Reqable can
+capture its HTTPS traffic (network security config trusting user CAs +
+Frida Gadget bypass script), signs it, verifies it statically, and uploads
+it as a build artifact. No emulator is used.
 
-Run it from the **Actions** tab → **Reqable APK Mod Builder** → **Run workflow**.
+## Usage (English)
+
+1. Go to the **Actions** tab → **Reqable APK Builder** → **Run workflow**.
+2. Fill in the inputs (below) and run.
+3. Download the artifact (named `Reqable-<package>`, kept for 14 days) and
+   install the APK. Uninstall the original app first if Android refuses the
+   install because the signature changed.
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `app_identifier` | — | Package name (e.g. `com.example.app`), Google Drive link, or direct APK/XAPK/APKS link |
+| `bypass_ssl` | `true` | Patch the network security config to trust system + user CAs |
+| `inject_frida` | `true` | Inject Frida Gadget with the bypass script (Tigon, OkHttp, WebView, generic TLS) |
+| `target_abi` | `auto` | `auto` keeps every native ABI in the APK (safest). `arm64-v8a` drops other ABIs for a much smaller APK (modern phones only) |
+| `remove_chinese_resources` | `false` | Remove Chinese (zh) language resources via a guarded apktool rebuild; if the rebuild fails, resources are kept |
+| `add_missing_network_security_config` | `true` | If the app has no network security config, add one via a guarded apktool rebuild; falls back to a warning |
+| `optimize_resources` | `false` | Run `aapt2 optimize` before signing; falls back to unoptimized on failure |
+
+The run summary shows package, version, original vs final size, ABIs kept,
+and which patches were applied or skipped.
+
+## ব্যবহার (বাংলা)
+
+1. **Actions** ট্যাব → **Reqable APK Builder** → **Run workflow**-তে যাও।
+2. ইনপুটগুলো দিয়ে workflow চালাও।
+3. Artifact (`Reqable-<package>`, ১৪ দিন থাকবে) ডাউনলোড করে APK ইনস্টল করো।
+   Signature বদলে যাওয়ায় ইনস্টল না হলে আগে মূল অ্যাপটি uninstall করো।
+
+| ইনপুট | ডিফল্ট | অর্থ |
+| --- | --- | --- |
+| `app_identifier` | — | প্যাকেজ নাম, Google Drive লিংক, অথবা সরাসরি APK/XAPK/APKS লিংক |
+| `bypass_ssl` | `true` | User CA বিশ্বাস করতে network security config প্যাচ করা |
+| `inject_frida` | `true` | Frida Gadget ও bypass script ঢোকানো |
+| `target_abi` | `auto` | `auto` = সব ABI রাখা (নিরাপদ)। `arm64-v8a` = অন্য ABI বাদ দিয়ে APK অনেক ছোট করা (শুধু আধুনিক ফোনে চলবে) |
+| `remove_chinese_resources` | `false` | Chinese (zh) ভাষার resource সরানো; rebuild ব্যর্থ হলে resource থেকে যাবে |
+| `add_missing_network_security_config` | `true` | অ্যাপে network security config না থাকলে যোগ করা; ব্যর্থ হলে warning দেবে |
+| `optimize_resources` | `false` | Signing-এর আগে `aapt2 optimize` চালানো |
+
+## Limitations / সীমাবদ্ধতা
+
+- The APK is re-signed, so its signature differs from the original:
+  updates over the original app, Play Integrity, and signature checks may
+  fail. / APK আবার সাইন করা হয়, তাই মূল অ্যাপের ওপর update বা Play
+  Integrity কাজ নাও করতে পারে।
+- Frida Gadget injection supports `arm64-v8a` and `armeabi-v7a` only.
+  x86-only APKs fail with a clear error instead of crashing at runtime.
+- If the app has no `networkSecurityConfig` and the guarded resource
+  rebuild fails, the config is not added (a warning is shown); the Frida
+  hooks still apply.
+- Native (non-Java) certificate pinning may still block capture; the
+  bypass script covers Tigon, OkHttp, WebView, and generic Java TLS.
+- Patched APKs trust user CAs and cleartext traffic: use them only for
+  testing your own apps, do not distribute them.
