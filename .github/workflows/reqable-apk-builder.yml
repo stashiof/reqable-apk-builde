@@ -1368,7 +1368,7 @@ jobs:
         run: |
           set -e
           python3 - << 'PYEOF'
-          import struct, sys, zipfile, shutil
+          import os, struct, sys, zipfile, shutil
 
           with zipfile.ZipFile("base_app.apk") as z:
               axml = bytearray(z.read("AndroidManifest.xml"))
