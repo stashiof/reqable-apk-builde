@@ -52,6 +52,11 @@ on:
         required: true
         type: boolean
         default: false
+      aggressive_transport:
+        description: 'Aggressive transport forcing (disable QUIC/DoH, force Tigon HTTP/2, NoiseGate/Ohai off, native X509_verify_cert). Default OFF: these can break normal connectivity/voice. Only enable if Reqable capture fails without it'
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -573,6 +578,7 @@ jobs:
         env:
           REQABLE_PROXY_HOST: ${{ github.event.inputs.reqable_proxy_host }}
           REQABLE_PROXY_PORT: ${{ github.event.inputs.reqable_proxy_port }}
+          REQABLE_AGGRESSIVE: ${{ github.event.inputs.aggressive_transport }}
         run: |
           set -e
           # Validate optional Reqable proxy inputs (empty host = off).
@@ -693,6 +699,40 @@ jobs:
 
           var PROXY_HOST = "__REQABLE_PROXY_HOST__";
           var PROXY_PORT = parseInt("__REQABLE_PROXY_PORT__", 10) || 0;
+          // Default OFF. Aggressive transport forcing (QUIC/DoH off, Tigon
+          // HTTP/2 + NoiseGate/Ohai off, native X509_verify_cert) can break
+          // normal connectivity -- e.g. voice/realtime -- even when Reqable
+          // is not running, so it is opt-in via aggressive_transport.
+          var AGGRESSIVE = "__REQABLE_AGGRESSIVE__" === "true";
+
+          // Conscrypt/X509TrustManagerExtensions List-returning overloads
+          // must get a java.util.List<X509Certificate>. Returning the raw
+          // X509Certificate[] argument (arguments[0]) is the wrong type and
+          // can fail every Java TLS handshake, so convert the chain.
+          function chainAsList(chain) {
+            var ArrayList = Java.use("java.util.ArrayList");
+            var list = ArrayList.$new();
+            if (chain) {
+              try {
+                for (var i = 0; i < chain.length; i++) list.add(chain[i]);
+              } catch (e) {
+                try { list.add(chain); } catch (e2) {}
+              }
+            }
+            return list;
+          }
+          function returnsList(ol) {
+            try {
+              return !!(ol.returnType && ol.returnType.className === "java.util.List");
+            } catch (e) { return false; }
+          }
+          // void overloads return nothing; List overloads return the chain.
+          function installChainHook(ol) {
+            ol.implementation = function () {
+              if (returnsList(ol)) return chainAsList(arguments[0]);
+              return undefined;
+            };
+          }
 
           function log(msg) { console.log("[Reqable-Bypass] " + msg); }
 
@@ -769,12 +809,18 @@ jobs:
           // ---------- Tigon / Meta ----------
           function patchConfig(cfg) {
             if (!cfg) return;
-            try { cfg.setForceHttp2(true); } catch (e) {}
-            try { cfg.setEnableNoiseGate(false); } catch (e) {}
+            // Always: only what Reqable capture needs.
             try { cfg.getDev().setTrustSandboxCertificates(true); } catch (e) {}
             try { cfg.getTls().setEnableCertificateVerificationWithProofOfPossession(false); } catch (e) {}
-            try { cfg.getOhai().setEnabled(false); } catch (e) {}
-            log("TigonHttpClientConfig patched (trustSandbox + forceHttp2, noise/ohai off)");
+            if (AGGRESSIVE) {
+              // Opt-in only: forcing HTTP/2 and disabling NoiseGate/Ohai can
+              // break voice/realtime and normal Tigon connectivity.
+              try { cfg.setForceHttp2(true); } catch (e) {}
+              try { cfg.setEnableNoiseGate(false); } catch (e) {}
+              try { cfg.getOhai().setEnabled(false); } catch (e) {}
+            }
+            log("TigonHttpClientConfig patched (trustSandbox + proof-of-possession off" +
+              (AGGRESSIVE ? ", forceHttp2, noise/ohai off" : "") + ")");
           }
 
           function hookTigon() {
@@ -805,11 +851,13 @@ jobs:
                   var Tls = Java.use("com.crossapp.tigonhttp.TigonHttpClientConfig$Tls");
                   var setVerify = Tls.setEnableCertificateVerificationWithProofOfPossession.overload("boolean");
                   setVerify.implementation = function () { return setVerify.call(this, false); };
-                  var Cfg = Java.use("com.crossapp.tigonhttp.TigonHttpClientConfig");
-                  var setHttp2 = Cfg.setForceHttp2.overload("boolean");
-                  setHttp2.implementation = function () { return setHttp2.call(this, true); };
-                  var setNoise = Cfg.setEnableNoiseGate.overload("boolean");
-                  setNoise.implementation = function () { return setNoise.call(this, false); };
+                  if (AGGRESSIVE) {
+                    var Cfg = Java.use("com.crossapp.tigonhttp.TigonHttpClientConfig");
+                    var setHttp2 = Cfg.setForceHttp2.overload("boolean");
+                    setHttp2.implementation = function () { return setHttp2.call(this, true); };
+                    var setNoise = Cfg.setEnableNoiseGate.overload("boolean");
+                    setNoise.implementation = function () { return setNoise.call(this, false); };
+                  }
                   hookState.tigonSetters = true;
                   log("hook installed: Tigon config setters");
                 } catch (e) {
@@ -844,20 +892,19 @@ jobs:
             hookState.genericTrust = true;
             Java.perform(function () {
               tryHook("Conscrypt TrustManagerImpl", function () {
-                var ArrayList = Java.use("java.util.ArrayList");
                 var TMImpl = Java.use("com.android.org.conscrypt.TrustManagerImpl");
+                // checkTrustedRecursive returns List<X509Certificate>: return
+                // the actual chain, not an empty list (downstream hostname /
+                // pinning code may need the validated chain).
                 if (TMImpl.checkTrustedRecursive) {
-                  TMImpl.checkTrustedRecursive.overloads.forEach(function (ol) {
-                    ol.implementation = function () { return ArrayList.$new(); };
-                  });
+                  TMImpl.checkTrustedRecursive.overloads.forEach(installChainHook);
                 }
-                // verifyChain / checkServerTrusted return the validated chain:
-                // hand back the chain we were given (first argument).
+                // verifyChain / checkServerTrusted: some overloads are void,
+                // others return List<X509Certificate> while arguments[0] is
+                // an X509Certificate[] -- convert, never return the array.
                 ["verifyChain", "checkServerTrusted"].forEach(function (name) {
                   if (TMImpl[name]) {
-                    TMImpl[name].overloads.forEach(function (ol) {
-                      ol.implementation = function () { return arguments[0]; };
-                    });
+                    TMImpl[name].overloads.forEach(installChainHook);
                   }
                 });
                 if (TMImpl.checkClientTrusted) {
@@ -868,9 +915,8 @@ jobs:
               });
               tryHook("X509TrustManagerExtensions", function () {
                 var Ext = Java.use("android.net.http.X509TrustManagerExtensions");
-                Ext.checkServerTrusted.overloads.forEach(function (ol) {
-                  ol.implementation = function () { return arguments[0]; };
-                });
+                // Returns List<X509Certificate>; arguments[0] is an array.
+                Ext.checkServerTrusted.overloads.forEach(installChainHook);
               });
               tryHook("SSLContext TrustManager", function () {
                 var SSLContext = Java.use("javax.net.ssl.SSLContext");
@@ -934,7 +980,11 @@ jobs:
                     };
                   });
                 }
-                if (Builder.sslSocketFactory) {
+                if (AGGRESSIVE && Builder.sslSocketFactory) {
+                  // Opt-in only: swapping in a TrustManager that does not
+                  // match the app's SSLSocketFactory can break handshakes.
+                  // By default the generic Conscrypt/SSLContext hooks and
+                  // the network security config already trust the Reqable CA.
                   var tm = getTrustManager().$new();
                   Builder.sslSocketFactory.overloads.forEach(function (ol) {
                     ol.implementation = function () {
@@ -970,28 +1020,14 @@ jobs:
                   ol.implementation = function () {};
                 });
               });
-              tryHook("Netty SslContextBuilder trustManager", function () {
-                var Builder = Java.use("io.netty.handler.ssl.SslContextBuilder");
-                Builder.trustManager.overloads.forEach(function (ol) {
-                  ol.implementation = function () { return this; };
-                });
-              });
-              tryHook("gRPC OkHttpChannelBuilder TLS settings", function () {
-                var Builder = Java.use("io.grpc.okhttp.OkHttpChannelBuilder");
-                ["sslSocketFactory", "hostnameVerifier"].forEach(function (name) {
-                  if (Builder[name]) {
-                    Builder[name].overloads.forEach(function (ol) {
-                      ol.implementation = function () { return this; };
-                    });
-                  }
-                });
-              });
-              tryHook("gRPC NettyChannelBuilder sslContext", function () {
-                var Builder = Java.use("io.grpc.netty.NettyChannelBuilder");
-                Builder.sslContext.overloads.forEach(function (ol) {
-                  ol.implementation = function () { return this; };
-                });
-              });
+              // NOTE: Netty SslContextBuilder.trustManager and gRPC builder
+              // sslSocketFactory/hostnameVerifier/sslContext hooks used to
+              // return `this` without applying anything. That silently
+              // discarded the app's own TLS configuration (custom trust
+              // managers / SSL contexts) and could break connectivity,
+              // without installing a permissive replacement -- so those
+              // no-op hooks are removed. Generic TLS hooks above still
+              // apply to stacks built on Conscrypt/SSLContext.
               tryHook("TrustKit", function () {
                 var TrustKit = Java.use("com.datatheorem.android.trustkit.TrustKit");
                 if (TrustKit.initializeWithNetworkSecurityConfiguration) {
@@ -1122,9 +1158,10 @@ jobs:
               { name: "SSL_set_verify", mode: "verifySetter" },
               { name: "SSL_get_verify_result", mode: "returnZero" },
               { name: "X509_STORE_CTX_get_error", mode: "returnZero" },
-              { name: "SSL_verify_peer_cert", mode: "returnZero" },
-              { name: "X509_verify_cert", mode: "returnOne" }
+              { name: "SSL_verify_peer_cert", mode: "returnZero" }
             ];
+            // Forcing X509_verify_cert to success globally is opt-in only.
+            if (AGGRESSIVE) targets.push({ name: "X509_verify_cert", mode: "returnOne" });
             var modules = [];
             try { modules = Process.enumerateModules(); } catch (e) {}
             targets.forEach(function (t) {
@@ -1186,7 +1223,8 @@ jobs:
             hookProxy();
             hookGenericTrust();
             hookGenericExtra();
-            hookTransport();
+            if (AGGRESSIVE) hookTransport();
+            else log("aggressive transport forcing off (QUIC/DoH/Tigon flags left as the app set them)");
             hookHucPinner();
             hookTigon();
             if ((!hookState.tigonHolder || !hookState.hucPinner) && attempts++ < 20) {
@@ -1204,6 +1242,9 @@ jobs:
           src = open("gadget_work/bypass.js", encoding="utf-8").read()
           src = src.replace("__REQABLE_PROXY_HOST__", os.environ.get("REQABLE_PROXY_HOST", ""))
           src = src.replace("__REQABLE_PROXY_PORT__", os.environ.get("REQABLE_PROXY_PORT", ""))
+          aggressive = "true" if os.environ.get("REQABLE_AGGRESSIVE", "").strip().lower() == "true" else "false"
+          src = src.replace("__REQABLE_AGGRESSIVE__", aggressive)
+          print("Aggressive transport forcing:", aggressive)
           open("gadget_work/bypass.js", "w", encoding="utf-8").write(src)
           print("Proxy values baked into bypass script.")
           PYEOF
