@@ -376,9 +376,11 @@ jobs:
             cp gadget_work/bypass.js "gadget_work/${ABI}/libfrida-gadget.js"
           done
 
-          # ---------- 4. 用 APKEditor 反编译，patch smali + 复制 gadget ----------
+          # ---------- 4. 用 apktool 反编译，patch smali + 复制 gadget ----------
+          # APKEditor is a resources editor and does not produce apktool-style
+          # dec/smali* directories, so use apktool for the smali patch.
           rm -rf dec
-          java -Xmx5g -jar tools_cache/APKEditor.jar d -i base_app.apk -o dec
+          java -Xmx5g -jar tools_cache/apktool.jar d --no-res -f base_app.apk -o dec
 
           python3 - << 'PYEOF'
           import os, re, shutil, subprocess, sys, glob
@@ -413,38 +415,58 @@ jobs:
               print("::error:: 无法找到 launcher activity，无法注入 Frida。")
               sys.exit(1)
 
-          # 在 dec 目录中找对应 smali
-          smali_dirs = glob.glob("dec/smali*")
+          # 在 dec 目录中递归找对应 smali (apktool: dec/smali, dec/smali_classes2, ...)
+          launcher_rel = launcher.replace(".", "/") + ".smali"
+          smali_dirs = sorted(d for d in glob.glob("dec/smali*") if os.path.isdir(d))
           target_smali = None
-          target_class = None
+          # 1) exact path under a smali root
           for sd in smali_dirs:
-              candidate = os.path.join(sd, launcher.replace(".", "/") + ".smali")
+              candidate = os.path.join(sd, launcher_rel)
               if os.path.exists(candidate):
                   target_smali = candidate
-                  target_class = launcher
                   break
-
+          # 2) recursive suffix match anywhere under dec/
           if not target_smali:
-              # 有些 rom 的 launcher 可能是别名，用 manifest 里的 activity name
-              # 尝试搜索所有 smali，找 .super Landroid/app/Activity; 且包含 onCreate
-              for sd in smali_dirs:
-                  for root, _, files in os.walk(sd):
-                      for f in files:
-                          if not f.endswith(".smali"):
-                              continue
-                          fp = os.path.join(root, f)
-                          text = open(fp, encoding="utf-8", errors="ignore").read()
-                          if ".super Landroid/app/Activity;" in text and ".method protected onCreate(Landroid/os/Bundle;)V" in text:
-                              # 尽量选包名匹配的
-                              target_smali = fp
-                              print("Fallback launcher smali:", fp)
-                              break
-                      if target_smali:
+              suffix = "/" + launcher_rel
+              for root, _, files in os.walk("dec"):
+                  for f in files:
+                      fp = os.path.join(root, f)
+                      if fp.replace(os.sep, "/").endswith(suffix):
+                          target_smali = fp
                           break
                   if target_smali:
                       break
+          # 3) fallback: any Activity subclass (superclass name contains Activity)
+          if not target_smali:
+              pkg_prefix = "/".join(launcher.split(".")[:2]) + "/"
+              super_re = re.compile(r"^\.super\s+L[^;\s]*Activity;", re.M)
+              candidates = []
+              for root, _, files in os.walk("dec"):
+                  for f in files:
+                      if not f.endswith(".smali"):
+                          continue
+                      fp = os.path.join(root, f)
+                      text = open(fp, encoding="utf-8", errors="ignore").read()
+                      if not super_re.search(text):
+                          continue
+                      score = 0
+                      if pkg_prefix in fp.replace(os.sep, "/"):
+                          score += 4
+                      if "onCreate(Landroid/os/Bundle;)V" in text:
+                          score += 2
+                      if "Main" in f or "Launcher" in f:
+                          score += 1
+                      candidates.append((score, fp))
+              if candidates:
+                  candidates.sort(key=lambda x: (-x[0], x[1]))
+                  target_smali = candidates[0][1]
+                  print("Fallback launcher smali:", target_smali)
 
           if not target_smali:
+              print("dec top-level:", sorted(os.listdir("dec")) if os.path.isdir("dec") else "<missing>")
+              print("smali dirs:", smali_dirs)
+              for sd in smali_dirs:
+                  print(sd, "entries:", sorted(os.listdir(sd))[:20])
               print("::error:: 找不到可注入的 launcher/Activity smali。")
               sys.exit(1)
 
@@ -456,36 +478,66 @@ jobs:
               '    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V\n'
           )
 
-          # 在 onCreate 的 .locals 之后插入
-          method_re = re.compile(
-              r"(\.method\s+(?:protected|public)\s+onCreate\(Landroid/os/Bundle;\)V\s*\n"
-              r"\s*\.locals\s+(\d+))"
-          )
-          m = method_re.search(text)
-          if m:
-              locals_n = int(m.group(2))
-              # 需要至少 1 个 local
-              if locals_n < 1:
-                  text = text.replace(m.group(1), m.group(1).replace(f".locals {locals_n}", ".locals 1"), 1)
-              insert_pos = m.end()
-              text = text[:insert_pos] + inject + text[insert_pos:]
-              open(target_smali, "w", encoding="utf-8").write(text)
+          def patch_method(text, name, sig):
+              # Insert loadLibrary at the start of name+sig, handling
+              # .locals/.registers and leading .param/.annotation directives.
+              lines = text.splitlines(True)
+              for i, line in enumerate(lines):
+                  if line.startswith(".method") and (name + sig) in line:
+                      insert_at = None
+                      for j in range(i + 1, min(len(lines), i + 80)):
+                          stripped = lines[j].strip()
+                          lm = re.match(r"\.(locals|registers)\s+(\d+)$", stripped)
+                          if lm:
+                              kind, n = lm.group(1), int(lm.group(2))
+                              if kind == "locals" and n < 1:
+                                  lines[j] = lines[j].replace(".locals %d" % n, ".locals 1")
+                              elif kind == "registers" and n < 3:
+                                  # p0=this, p1=arg, need v0 as a separate register
+                                  lines[j] = lines[j].replace(".registers %d" % n, ".registers 3")
+                              insert_at = j + 1
+                              continue
+                          if insert_at is not None:
+                              if stripped.startswith(".") or stripped == "":
+                                  insert_at = j + 1
+                                  continue
+                              break
+                          if stripped.startswith(".end method"):
+                              break
+                      if insert_at is None:
+                          return None
+                      lines.insert(insert_at, inject)
+                      return "".join(lines)
+              return None
+
+          patched = patch_method(text, "onCreate", "(Landroid/os/Bundle;)V")
+          if patched is not None:
+              text = patched
               print("✅ 在 onCreate 中插入 loadLibrary(\"frida-gadget\")")
           else:
-              # 尝试 attachBaseContext
-              method_re2 = re.compile(
-                  r"(\.method\s+(?:protected|public)\s+attachBaseContext\(Landroid/content/Context;\)V\s*\n"
-                  r"\s*\.locals\s+(\d+))"
-              )
-              m2 = method_re2.search(text)
-              if m2:
-                  insert_pos = m2.end()
-                  text = text[:insert_pos] + inject + text[insert_pos:]
-                  open(target_smali, "w", encoding="utf-8").write(text)
+              patched = patch_method(text, "attachBaseContext", "(Landroid/content/Context;)V")
+              if patched is not None:
+                  text = patched
                   print("✅ 在 attachBaseContext 中插入 loadLibrary")
               else:
-                  print("::error:: 目标类没有 onCreate 或 attachBaseContext，无法注入。")
-                  sys.exit(1)
+                  # Neither method exists: create onCreate that loads the
+                  # gadget and delegates to the superclass.
+                  sm = re.search(r"^\.super\s+(L[^;\s]+;)", text, re.M)
+                  if not sm:
+                      print("::error:: 目标类没有 .super，无法创建 onCreate。")
+                      sys.exit(1)
+                  new_method = (
+                      "\n.method protected onCreate(Landroid/os/Bundle;)V\n"
+                      "    .locals 1\n"
+                      + inject
+                      + "    invoke-super {p0, p1}, " + sm.group(1)
+                      + "->onCreate(Landroid/os/Bundle;)V\n"
+                      "    return-void\n"
+                      ".end method\n"
+                  )
+                  text = text.rstrip() + "\n" + new_method
+                  print("✅ 创建 onCreate 并插入 loadLibrary(\"frida-gadget\")")
+          open(target_smali, "w", encoding="utf-8").write(text)
 
           # 复制 gadget 文件到 dec/lib/<abi>/
           for abi in ["arm64-v8a", "armeabi-v7a"]:
@@ -497,11 +549,21 @@ jobs:
               for fn in os.listdir(src_dir):
                   shutil.copy2(os.path.join(src_dir, fn), os.path.join(dst_dir, fn))
               print(f"Copied gadget for {abi}")
+
+          # Keep native libs stored uncompressed so System.loadLibrary works
+          # even when the app sets extractNativeLibs=false.
+          yml_path = os.path.join("dec", "apktool.yml")
+          if os.path.exists(yml_path):
+              yml = open(yml_path, encoding="utf-8").read()
+              if re.search(r"^doNotCompress:\s*$", yml, re.M) and not re.search(r"^\s*-\s*so\s*$", yml, re.M):
+                  yml = re.sub(r"^(doNotCompress:\s*\n)", r"\g<1>- so\n", yml, count=1, flags=re.M)
+                  open(yml_path, "w", encoding="utf-8").write(yml)
+                  print("apktool.yml: added 'so' to doNotCompress")
           PYEOF
 
           # ---------- 5. 重新打包 ----------
           rm -f base_app_frida.apk
-          java -Xmx5g -jar tools_cache/APKEditor.jar b -i dec -o base_app_frida.apk
+          java -Xmx5g -jar tools_cache/apktool.jar b dec -o base_app_frida.apk
           unzip -tqq base_app_frida.apk
           mv base_app_frida.apk base_app.apk
           rm -rf dec gadget_work
