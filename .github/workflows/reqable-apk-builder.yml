@@ -1,26 +1,35 @@
-name: Reqable APK Mod Builder (Tigon-aware) 🚀
+name: Reqable APK Builder
 
 on:
   workflow_dispatch:
     inputs:
       app_identifier:
-        description: '包名 (com.example.app) 或 Google Drive / Direct APK 链接'
+        description: 'Package name (com.example.app) or Google Drive / direct APK link'
         required: true
         type: string
       bypass_ssl:
-        description: '同时 patch network_security_config (system + user CA)?'
+        description: 'Patch network_security_config to trust system + user CAs'
         required: true
         type: boolean
         default: true
       inject_frida:
-        description: '注入 Frida Gadget + Tigon bypass 脚本 (必要)'
+        description: 'Inject Frida Gadget with the Tigon bypass script'
         required: true
         type: boolean
         default: true
 
+permissions:
+  contents: read
+
+concurrency:
+  group: reqable-apk-builder
+  cancel-in-progress: false
+
 jobs:
   build_reqable_apk:
+    name: Build Reqable-ready APK
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -74,16 +83,16 @@ jobs:
           }
 
           if [[ "$ID" == http* ]] || [[ "$ID" == *"drive.google.com"* ]]; then
-            echo "→ 从链接下载..."
+            echo "Downloading from link..."
             if [[ "$ID" == *"drive.google.com"* ]]; then
-              gdown --fuzzy "$ID" -O downloaded_file || { echo "::error::Google Drive 下载失败，请检查公开分享权限。"; exit 1; }
+              gdown --fuzzy "$ID" -O downloaded_file || { echo "::error::Google Drive download failed. Check the public sharing permission."; exit 1; }
             else
-              curl -fL -sS -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" --max-time 300 "$ID" -o downloaded_file || { echo "::error::直链下载失败。"; exit 1; }
+              curl -fL -sS -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" --max-time 300 "$ID" -o downloaded_file || { echo "::error::Direct link download failed."; exit 1; }
             fi
-            is_valid_zip downloaded_file || { echo "::error::下载的文件不是有效 ZIP/APK。"; exit 1; }
+            is_valid_zip downloaded_file || { echo "::error::Downloaded file is not a valid ZIP/APK."; exit 1; }
             SUCCESS=1
           else
-            echo "→ 通过包名下载: $ID"
+            echo "Downloading by package name: $ID"
             ../tools_cache/apkeep -a "$ID" -d apk-pure . || true
             DL_CANDIDATE=$(find . -maxdepth 1 \( -name "*.apk" -o -name "*.xapk" -o -name "*.apks" \) | head -n1)
             if [ -n "$DL_CANDIDATE" ] && is_valid_zip "$DL_CANDIDATE"; then
@@ -95,7 +104,7 @@ jobs:
             fi
           fi
 
-          test "$SUCCESS" -eq 1 || { echo "::error::APK 下载失败。"; exit 1; }
+          test "$SUCCESS" -eq 1 || { echo "::error::APK download failed."; exit 1; }
 
           APKS_FILE=$(find . -name "*.apks" -o -name "*.xapk" | head -n1)
           APK_COUNT=$(find . -name "*.apk" -o -name "downloaded_file" | wc -l)
@@ -118,20 +127,18 @@ jobs:
 
           cd ..
           rm -rf download_work split_bundle.apks
-          is_valid_zip base_app.apk || { echo "::error::base_app.apk 损坏。"; exit 1; }
-          echo "✅ base_app.apk 就绪 ($(du -h base_app.apk | cut -f1))."
+          is_valid_zip base_app.apk || { echo "::error::base_app.apk is corrupted."; exit 1; }
+          echo "base_app.apk is ready ($(du -h base_app.apk | cut -f1))."
 
-      # ============================================================
-      # Step 1: network_security_config binary replace (基础层)
-      # ============================================================
+      # Step 1: replace network_security_config in place
       - name: Patch Network Security Config (binary replace)
         if: ${{ github.event.inputs.bypass_ssl == 'true' }}
         run: |
           set -e
           AAPT2=$(find /usr/local/lib/android/sdk/build-tools -name "aapt2" 2>/dev/null | sort -V | tail -n1)
           ANDROID_JAR=$(find /usr/local/lib/android/sdk/platforms -name "android.jar" 2>/dev/null | sort -V | tail -n1)
-          test -n "$AAPT2" || { echo "::error::aapt2 未找到。"; exit 1; }
-          test -n "$ANDROID_JAR" || { echo "::error::android.jar 未找到。"; exit 1; }
+          test -n "$AAPT2" || { echo "::error::aapt2 not found."; exit 1; }
+          test -n "$ANDROID_JAR" || { echo "::error::android.jar not found."; exit 1; }
           echo "AAPT2=$AAPT2" >> "$GITHUB_ENV"
 
           rm -rf reqable_work
@@ -164,7 +171,7 @@ jobs:
             -R reqable_work/compiled_res.zip
           unzip -q reqable_work/res_pkg.apk "res/xml/network_security_config.xml" -d reqable_work/extracted
           test -s reqable_work/extracted/res/xml/network_security_config.xml \
-            || { echo "::error::compiled network_security_config.xml 未生成。"; exit 1; }
+            || { echo "::error::Compiled network_security_config.xml was not generated."; exit 1; }
 
           AAPT2="$AAPT2" python3 - << 'PYEOF'
           import os, re, subprocess, sys, zipfile
@@ -180,7 +187,7 @@ jobs:
           m = re.search(r"networkSecurityConfig\(0x[0-9a-fA-F]+\)=@0x([0-9a-fA-F]+)", manifest)
           name_m = re.search(r"networkSecurityConfig\(0x[0-9a-fA-F]+\)=@xml/([^\s]+)", manifest)
           if not m and not name_m:
-              print("⚠️ Manifest 中没有 networkSecurityConfig；跳过 binary replace。")
+              print("No networkSecurityConfig in the manifest; skipping the config replacement.")
               sys.exit(0)
 
           resources = dump("dump", "resources", apk)
@@ -201,7 +208,7 @@ jobs:
 
           target_paths = sorted(set(target_paths))
           if not target_paths:
-              print("⚠️ 找不到 networkSecurityConfig 文件路径；跳过。")
+              print("Could not find the networkSecurityConfig file path; skipping.")
               sys.exit(0)
 
           sig = re.compile(r"^META-INF/[^/]+\.(SF|RSA|DSA|EC)$|^META-INF/MANIFEST\.MF$")
@@ -216,7 +223,7 @@ jobs:
                   zout.writestr(info, data)
 
           open("patched_paths.txt", "w").write("\n".join(target_paths))
-          print("✅ network_security_config 已替换:", target_paths)
+          print("network_security_config replaced:", target_paths)
           PYEOF
 
           if [ -f base_app_patched.apk ]; then
@@ -225,15 +232,14 @@ jobs:
           fi
           rm -rf reqable_work
 
-      # ============================================================
-      # Step 2: 注入 Frida Gadget + Tigon bypass 脚本 (核心修复)
-      # ============================================================
+      # Step 2: inject Frida Gadget and the Tigon bypass script
+      # This is the step the Muse/Tigon app actually needs.
       - name: Inject Frida Gadget + Tigon Bypass Script
         if: ${{ github.event.inputs.inject_frida == 'true' }}
         run: |
           set -e
 
-          # ---------- 1. 下载 Frida Gadget (arm64-v8a + armeabi-v7a) ----------
+          # 1. Download Frida Gadget (arm64-v8a + armeabi-v7a)
           FRIDA_VER="16.5.7"
           rm -rf gadget_work
           mkdir -p gadget_work/arm64-v8a gadget_work/armeabi-v7a
@@ -248,70 +254,95 @@ jobs:
           unxz -f gadget_work/gadget-arm.so.xz
           mv gadget_work/gadget-arm.so gadget_work/armeabi-v7a/libfrida-gadget.so
 
-          # ---------- 2. Gadget 配置 (script 模式) ----------
+          # 2. Gadget config (script mode, loaded at startup)
           for ABI in arm64-v8a armeabi-v7a; do
             cat > "gadget_work/${ABI}/libfrida-gadget.config.so" << 'EOF'
           {
             "interaction": {
               "type": "script",
-              "path": "libfrida-gadget.js",
+              "path": "libfrida-gadget.script.so",
               "on_change": "reload"
             }
           }
           EOF
           done
 
-          # ---------- 3. 增强版 Tigon / Meta bypass 脚本 ----------
+          # 3. Tigon / Meta bypass script
           cat > gadget_work/bypass.js << 'JSEOF'
           'use strict';
 
-          function log(msg) { console.log("[Muse-Tigon-Bypass] " + msg); }
+          function log(msg) { console.log("[Reqable-Bypass] " + msg); }
 
-          // A. 核心：修改 TigonMNSConfig 标志，绕过 Tigon MNS 的证书校验
-          function hookTigonMNS() {
-            Java.perform(function () {
-              try {
-                const Holder = Java.use("com.facebook.tigon.tigonmns.TigonMNSServiceHolder");
-                Holder.initHybrid.overloads.forEach(function (ol, i) {
-                  const sig = ol.argumentTypes.map(function (t) { return t.className; });
-                  if (sig.length >= 1 && sig[0] === "com.facebook.tigon.tigonmns.TigonMNSConfig") {
-                    log("Hooking initHybrid overload #" + i);
-                    ol.implementation = function () {
-                      const cfg = arguments[0];
-                      if (cfg) {
-                        try { if (cfg.setEnableCertificateVerificationWithProofOfPossession) cfg.setEnableCertificateVerificationWithProofOfPossession(false); } catch (e) {}
-                        try { if (cfg.setTrustSandboxCertificates) cfg.setTrustSandboxCertificates(true); } catch (e) {}
-                        try { if (cfg.setForceHttp2) cfg.setForceHttp2(true); } catch (e) {}
-                      }
-                      log("TigonMNSConfig flags patched");
-                      return ol.apply(this, arguments);
-                    };
-                  }
-                });
-              } catch (e) {
-                log("TigonMNSServiceHolder hook failed: " + e);
-              }
-            });
+          function patchConfig(cfg) {
+            if (!cfg) return;
+            try { cfg.setForceHttp2(true); } catch (e) {}
+            try { cfg.setEnableNoiseGate(false); } catch (e) {}
+            try { cfg.getDev().setTrustSandboxCertificates(true); } catch (e) {}
+            try { cfg.getTls().setEnableCertificateVerificationWithProofOfPossession(false); } catch (e) {}
+            try { cfg.getOhai().setEnabled(false); } catch (e) {}
+            log("TigonHttpClientConfig patched (trustSandbox + forceHttp2, noise/ohai off)");
           }
 
-          // B. 直接针对 HucClient 的 CertificatePinner (Muse 中可见)
+          // A. Real Tigon entry point in this app (verified from the APK dex):
+          //    com.crossapp.tigonhttp.TigonHttpClient$TigonHttpClientServiceHolder
+          //    .initHybrid(TigonHttpClientConfig, ...)
+          function hookTigon() {
+            var ok = false;
+            Java.perform(function () {
+              try {
+                const Holder = Java.use("com.crossapp.tigonhttp.TigonHttpClient$TigonHttpClientServiceHolder");
+                Holder.initHybrid.overloads.forEach(function (ol) {
+                  ol.implementation = function () {
+                    patchConfig(arguments[0]);
+                    return ol.apply(this, arguments);
+                  };
+                });
+                ok = true;
+                log("TigonHttpClientServiceHolder.initHybrid hooked");
+              } catch (e) {
+                log("Tigon holder hook failed: " + e);
+              }
+              // Force the flags even if something sets them back later.
+              try {
+                const Dev = Java.use("com.crossapp.tigonhttp.TigonHttpClientConfig$Dev");
+                Dev.setTrustSandboxCertificates.implementation = function () {
+                  return this.setTrustSandboxCertificates(true);
+                };
+                const Tls = Java.use("com.crossapp.tigonhttp.TigonHttpClientConfig$Tls");
+                Tls.setEnableCertificateVerificationWithProofOfPossession.implementation = function () {
+                  return this.setEnableCertificateVerificationWithProofOfPossession(false);
+                };
+                const Cfg = Java.use("com.crossapp.tigonhttp.TigonHttpClientConfig");
+                Cfg.setForceHttp2.implementation = function () {
+                  return this.setForceHttp2(true);
+                };
+                Cfg.setEnableNoiseGate.implementation = function () {
+                  return this.setEnableNoiseGate(false);
+                };
+              } catch (e) {}
+            });
+            return ok;
+          }
+
+          // B. HucClient pinning: the real method is
+          //    checkCertificates(String, Certificate[]), not checkServerTrusted.
           function hookHucPinner() {
             Java.perform(function () {
               try {
                 const Pinner = Java.use("com.facebook.tigon.tigonhuc.HucClient$CertificatePinner");
-                Pinner.checkServerTrusted.overloads.forEach(function (ol) {
+                Pinner.checkCertificates.overloads.forEach(function (ol) {
                   ol.implementation = function () {
-                    log("HucClient$CertificatePinner.checkServerTrusted bypassed");
+                    log("HucClient CertificatePinner.checkCertificates bypassed");
                   };
                 });
-                log("HucClient$CertificatePinner found");
+                log("HucClient CertificatePinner hooked");
               } catch (e) {
-                log("HucClient$CertificatePinner not present or hook failed: " + e);
+                log("HucClient CertificatePinner hook failed: " + e);
               }
             });
           }
 
-          // C. 通用 TrustManager / SSLContext bypass (兜底)
+          // C. Generic TrustManager / SSLContext bypass (fallback for Java TLS)
           function hookGenericTrust() {
             Java.perform(function () {
               try {
@@ -321,10 +352,8 @@ jobs:
                   TMImpl.checkTrustedRecursive.implementation = function () {
                     return ArrayList.$new();
                   };
-                  log("TrustManagerImpl.checkTrustedRecursive bypassed");
                 }
               } catch (e) {}
-
               try {
                 const X509TM = Java.use("javax.net.ssl.X509TrustManager");
                 const SSLContext = Java.use("javax.net.ssl.SSLContext");
@@ -333,9 +362,11 @@ jobs:
                   methods: {
                     checkClientTrusted: function () {},
                     checkServerTrusted: function () {},
-                    getAcceptedIssuers: function () { return []; }
+                    getAcceptedIssuers: function () {
+                      return Java.array("java.security.cert.X509Certificate", []);
+                    }
                   },
-                  name: "com.muse.tigon.bypass.TrustManager"
+                  name: "com.reqable.bypass.TrustManager"
                 });
                 const tms = [TrustManager.$new()];
                 SSLContext.init.overload(
@@ -350,42 +381,38 @@ jobs:
             });
           }
 
-          // 延迟执行，等待 Tigon 类加载
+          // Install immediately: the gadget is loaded from
+          // Application.attachBaseContext, before Tigon initialises.
+          // Retry briefly only if the Tigon class is not visible yet.
+          var attempts = 0;
           function main() {
             hookGenericTrust();
-            hookTigonMNS();
             hookHucPinner();
-          }
-
-          Java.perform(function () {
-            try {
-              const ActivityThread = Java.use("android.app.ActivityThread");
-              const currentApp = ActivityThread.currentApplication();
-              if (currentApp) {
-                main();
-              } else {
-                setTimeout(main, 1500);
-              }
-            } catch (e) {
-              setTimeout(main, 2000);
+            if (!hookTigon() && attempts++ < 20) {
+              setTimeout(main, 250);
             }
-          });
+          }
+          main();
+
           JSEOF
 
           for ABI in arm64-v8a armeabi-v7a; do
-            cp gadget_work/bypass.js "gadget_work/${ABI}/libfrida-gadget.js"
+            cp gadget_work/bypass.js "gadget_work/${ABI}/libfrida-gadget.script.so"
           done
 
-          # ---------- 4. 用 apktool 反编译，patch smali + 复制 gadget ----------
+          # 4. Decompile with apktool, patch smali, copy the gadget
+          # APKEditor is a resources editor and does not produce apktool-style
+          # dec/smali* directories, so use apktool for the smali patch.
           rm -rf dec
           java -Xmx5g -jar tools_cache/apktool.jar d --no-res -f base_app.apk -o dec
 
           python3 - << 'PYEOF'
           import os, re, shutil, subprocess, sys, glob
 
-          # 找 launcher activity
+          # Find the launcher activity
           aapt2 = os.environ.get("AAPT2")
           if not aapt2:
+              # fallback: find aapt2
               aapt2 = subprocess.run(
                   "find /usr/local/lib/android/sdk/build-tools -name aapt2 | sort -V | tail -n1",
                   shell=True, capture_output=True, text=True
@@ -397,6 +424,8 @@ jobs:
           ).stdout
 
           launcher = None
+          # Parse the MAIN + LAUNCHER activity name
+          # aapt2 dump badging is the reliable source
           badging = subprocess.run(
               [aapt2, "dump", "badging", "base_app.apk"],
               capture_output=True, text=True
@@ -406,18 +435,31 @@ jobs:
               launcher = m.group(1)
               print("Launcher activity:", launcher)
 
+          # Prefer the Application class: loading the gadget in
+          # attachBaseContext happens before Tigon/network init, whereas
+          # launcher Activity.onCreate is far too late (hooks miss init).
+          app_m = re.search(
+              r"E: application\b.*?A: android:name\([^)]*\)=\"([^\"]+)\"",
+              manifest, re.S)
+          if app_m:
+              launcher = app_m.group(1)
+              print("Application class (gadget injection target):", launcher)
+
           if not launcher:
-              print("::error:: 无法找到 launcher activity，无法注入 Frida。")
+              print("::error:: Could not find the launcher activity; cannot inject Frida.")
               sys.exit(1)
 
+          # Find the matching smali under dec/ (dec/smali, dec/smali_classes2, ...)
           launcher_rel = launcher.replace(".", "/") + ".smali"
           smali_dirs = sorted(d for d in glob.glob("dec/smali*") if os.path.isdir(d))
           target_smali = None
+          # 1) exact path under a smali root
           for sd in smali_dirs:
               candidate = os.path.join(sd, launcher_rel)
               if os.path.exists(candidate):
                   target_smali = candidate
                   break
+          # 2) recursive suffix match anywhere under dec/
           if not target_smali:
               suffix = "/" + launcher_rel
               for root, _, files in os.walk("dec"):
@@ -428,6 +470,7 @@ jobs:
                           break
                   if target_smali:
                       break
+          # 3) fallback: any Activity subclass (superclass name contains Activity)
           if not target_smali:
               pkg_prefix = "/".join(launcher.split(".")[:2]) + "/"
               super_re = re.compile(r"^\.super\s+L[^;\s]*Activity;", re.M)
@@ -454,7 +497,11 @@ jobs:
                   print("Fallback launcher smali:", target_smali)
 
           if not target_smali:
-              print("::error:: 找不到可注入的 launcher/Activity smali。")
+              print("dec top-level:", sorted(os.listdir("dec")) if os.path.isdir("dec") else "<missing>")
+              print("smali dirs:", smali_dirs)
+              for sd in smali_dirs:
+                  print(sd, "entries:", sorted(os.listdir(sd))[:20])
+              print("::error:: Could not find a launcher/Activity smali file to inject into.")
               sys.exit(1)
 
           print("Target smali:", target_smali)
@@ -466,6 +513,8 @@ jobs:
           )
 
           def patch_method(text, name, sig):
+              # Insert loadLibrary at the start of name+sig, handling
+              # .locals/.registers and leading .param/.annotation directives.
               lines = text.splitlines(True)
               for i, line in enumerate(lines):
                   if line.startswith(".method") and (name + sig) in line:
@@ -478,6 +527,7 @@ jobs:
                               if kind == "locals" and n < 1:
                                   lines[j] = lines[j].replace(".locals %d" % n, ".locals 1")
                               elif kind == "registers" and n < 3:
+                                  # p0=this, p1=arg, need v0 as a separate register
                                   lines[j] = lines[j].replace(".registers %d" % n, ".registers 3")
                               insert_at = j + 1
                               continue
@@ -494,33 +544,36 @@ jobs:
                       return "".join(lines)
               return None
 
-          patched = patch_method(text, "onCreate", "(Landroid/os/Bundle;)V")
+          patched = patch_method(text, "attachBaseContext", "(Landroid/content/Context;)V")
           if patched is not None:
               text = patched
-              print("✅ 在 onCreate 中插入 loadLibrary(\"frida-gadget\")")
+              print("loadLibrary(\"frida-gadget\") inserted in attachBaseContext")
           else:
-              patched = patch_method(text, "attachBaseContext", "(Landroid/content/Context;)V")
+              patched = patch_method(text, "onCreate", "(Landroid/os/Bundle;)V")
               if patched is not None:
                   text = patched
-                  print("✅ 在 attachBaseContext 中插入 loadLibrary")
+                  print("loadLibrary(\"frida-gadget\") inserted in onCreate")
               else:
+                  # Neither method exists: create onCreate that loads the
+                  # gadget and delegates to the superclass.
                   sm = re.search(r"^\.super\s+(L[^;\s]+;)", text, re.M)
                   if not sm:
-                      print("::error:: 目标类没有 .super，无法创建 onCreate。")
+                      print("::error:: Target class has no .super; cannot create the injection method.")
                       sys.exit(1)
                   new_method = (
-                      "\n.method protected onCreate(Landroid/os/Bundle;)V\n"
+                      "\n.method protected attachBaseContext(Landroid/content/Context;)V\n"
                       "    .locals 1\n"
                       + inject
                       + "    invoke-super {p0, p1}, " + sm.group(1)
-                      + "->onCreate(Landroid/os/Bundle;)V\n"
+                      + "->attachBaseContext(Landroid/content/Context;)V\n"
                       "    return-void\n"
                       ".end method\n"
                   )
                   text = text.rstrip() + "\n" + new_method
-                  print("✅ 创建 onCreate 并插入 loadLibrary(\"frida-gadget\")")
+                  print("✅ created attachBaseContext with loadLibrary(\"frida-gadget\")")
           open(target_smali, "w", encoding="utf-8").write(text)
 
+          # Copy gadget files to dec/lib/<abi>/ (only ABIs present in the APK)
           import zipfile as _zf
           try:
               _present = sorted({n.split("/")[1] for n in _zf.ZipFile("base_app.apk").namelist() if n.startswith("lib/") and len(n.split("/")) > 2})
@@ -538,6 +591,8 @@ jobs:
                   shutil.copy2(os.path.join(src_dir, fn), os.path.join(dst_dir, fn))
               print(f"Copied gadget for {abi}")
 
+          # Keep native libs stored uncompressed so System.loadLibrary works
+          # even when the app sets extractNativeLibs=false.
           yml_path = os.path.join("dec", "apktool.yml")
           if os.path.exists(yml_path):
               yml = open(yml_path, encoding="utf-8").read()
@@ -547,17 +602,93 @@ jobs:
                   print("apktool.yml: added 'so' to doNotCompress")
           PYEOF
 
-          # ---------- 5. 重新打包 ----------
+          # 5. Rebuild the APK
           rm -f base_app_frida.apk
           java -Xmx5g -jar tools_cache/apktool.jar b dec -o base_app_frida.apk
           unzip -tqq base_app_frida.apk
           mv base_app_frida.apk base_app.apk
           rm -rf dec gadget_work
-          echo "✅ Frida Gadget 与增强版 Tigon bypass 脚本已注入。"
+          echo "Frida Gadget and the Tigon bypass script were injected."
 
-      # ============================================================
-      # 签名 & 上传
-      # ============================================================
+      - name: Force extractNativeLibs=true (so gadget config/script extract)
+        if: ${{ github.event.inputs.inject_frida == 'true' }}
+        run: |
+          set -e
+          python3 - << 'PYEOF'
+          import struct, zipfile, shutil
+
+          # Minimal binary-XML (AXML) patcher: find the application
+          # element's extractNativeLibs attribute and set it to true.
+          # No resource recompile, everything else stays byte-identical.
+          with zipfile.ZipFile("base_app.apk") as z:
+              axml = bytearray(z.read("AndroidManifest.xml"))
+
+          def u16(b, o): return struct.unpack_from("<H", b, o)[0]
+          def u32(b, o): return struct.unpack_from("<I", b, o)[0]
+
+          # string pool
+          assert u16(axml, 0) == 0x0003, "not AXML"
+          off = u16(axml, 2)
+          strings = []
+          while off < len(axml):
+              ctype, hsize, size = u16(axml, off), u16(axml, off+2), u32(axml, off+4)
+              if ctype == 0x0001:  # string pool
+                  count, flags = u32(axml, off+8), u32(axml, off+16)
+                  starts = u32(axml, off+20)
+                  utf8 = bool(flags & (1 << 8))
+                  for i in range(count):
+                      so = off + starts + u32(axml, off + hsize + 4*i)
+                      if utf8:
+                          n = axml[so]; so += 1
+                          if n & 0x80: so += 1
+                          ln = axml[so]; so += 1
+                          if ln & 0x80:
+                              ln = ((ln & 0x7f) << 8) | axml[so]; so += 1
+                          strings.append(axml[so:so+ln].decode("utf-8", "replace"))
+                      else:
+                          ln = u16(axml, so); so += 2
+                          if ln & 0x8000:
+                              ln = ((ln & 0x7fff) << 16) | u16(axml, so); so += 2
+                          strings.append(axml[so:so+2*ln].decode("utf-16-le", "replace"))
+                  break
+              off += size
+          assert strings, "no string pool"
+          target = strings.index("extractNativeLibs")
+
+          patched = 0
+          off = u16(axml, 2)
+          while off < len(axml):
+              ctype, hsize, size = u16(axml, off), u16(axml, off+2), u32(axml, off+4)
+              if size <= 0: break
+              if ctype == 0x0102:  # start element
+                  attr_start = u16(axml, off+24)
+                  attr_count = u16(axml, off+28)
+                  for i in range(attr_count):
+                      a = off + 16 + attr_start + 20*i
+                      name_idx = u32(axml, a+4)
+                      if name_idx == target:
+                          # Res_value at a+12: size(2) res0(1) dataType(1) data(4)
+                          struct.pack_into("<B", axml, a+15, 0x12)   # TYPE_INT_BOOLEAN
+                          struct.pack_into("<I", axml, a+16, 0xFFFFFFFF)  # true
+                          patched += 1
+              off += size
+          print("extractNativeLibs attributes patched:", patched)
+          assert patched >= 1, "extractNativeLibs attribute not found"
+
+          with zipfile.ZipFile("base_app.apk") as zin, \
+               zipfile.ZipFile("base_app_extract.apk", "w") as zout:
+              for item in zin.infolist():
+                  data = bytes(axml) if item.filename == "AndroidManifest.xml" else zin.read(item.filename)
+                  info = zipfile.ZipInfo(item.filename, date_time=item.date_time)
+                  info.compress_type = item.compress_type
+                  info.external_attr = item.external_attr
+                  zout.writestr(info, data)
+          shutil.move("base_app_extract.apk", "base_app.apk")
+          print("extractNativeLibs=true")
+          PYEOF
+          unzip -tqq base_app.apk
+
+      # Sign and upload
       - name: Sign & Verify APK
         env:
           KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -577,10 +708,10 @@ jobs:
           fi
 
           FINAL_APK=$(find output_signed -name "*.apk" | head -n1)
-          test -s "$FINAL_APK" || { echo "::error::未找到签名后的 APK。"; exit 1; }
-          unzip -tqq "$FINAL_APK" || { echo "::error::签名后 APK 损坏。"; exit 1; }
+          test -s "$FINAL_APK" || { echo "::error::Signed APK not found."; exit 1; }
+          unzip -tqq "$FINAL_APK" || { echo "::error::Signed APK is corrupted."; exit 1; }
           java -Xmx2g -jar tools_cache/uber-apk-signer.jar -a "$FINAL_APK" --onlyVerify
-          echo "✅ 签名验证通过。"
+          echo "Signature verification passed."
 
       - name: Upload Final APK
         uses: actions/upload-artifact@v4
@@ -588,3 +719,5 @@ jobs:
           name: Reqable-Ready-APK-Tigon
           path: output_signed/*.apk
           compression-level: 0
+          if-no-files-found: error
+
