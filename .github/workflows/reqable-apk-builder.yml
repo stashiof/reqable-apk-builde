@@ -771,49 +771,66 @@ jobs:
           }
 
           function patchConfig(cfg) {
-            if (!cfg) return;
-            try { cfg.getDev().setTrustSandboxCertificates(true); } catch (e) {}
+            if (!cfg || !cfg.getDev || !cfg.getTls) return;
+            var devOk = false, popOk = false;
+            try { cfg.getDev().setTrustSandboxCertificates(true); devOk = true; } catch (e) {}
             if (AGGRESSIVE) {
-              try { cfg.getTls().setEnableCertificateVerificationWithProofOfPossession(false); } catch (e) {}
+              try { cfg.getTls().setEnableCertificateVerificationWithProofOfPossession(false); popOk = true; } catch (e) {}
             }
-            log("TigonHttpClientConfig patched (trustSandbox" + (AGGRESSIVE ? ", PoP off" : "") + ")");
+            log("TigonHttpClientConfig patched (trustSandbox=" + devOk +
+                (AGGRESSIVE ? ", PoP off=" + popOk : ", PoP left on (aggressive off)") + ")");
           }
 
           function hookTigon() {
             Java.perform(function () {
               if (!hookState.tigonHolder) {
+                // Both holders must be hooked: the Noise holder has its own
+                // native initHybrid overload and does not call the base one,
+                // so hooking only the base class never patches the config
+                // of the client the app actually creates.
                 var holderCandidates = [
                   "com.crossapp.tigonhttp.TigonHttpClient$TigonHttpClientServiceHolder",
-                  "com.facebook.tigon.tigonmnet.TigonMNSServiceHolder",
-                  "com.facebook.tigon.TigonServiceHolder"
+                  "com.crossapp.tigonhttp.noise.TigonHttpClientWithNoise$TigonHttpClientWithNoiseServiceHolder"
                 ];
+                var hooked = 0;
                 holderCandidates.forEach(function (clsName) {
                   try {
                     var Holder = Java.use(clsName);
                     if (Holder.initHybrid) {
                       Holder.initHybrid.overloads.forEach(function (ol) {
                         ol.implementation = function () {
-                          for (var i = 0; i < arguments.length; i++) {
-                            patchConfig(arguments[i]);
-                          }
+                          patchConfig(arguments[0]);
                           return ol.apply(this, arguments);
                         };
                       });
-                      hookState.tigonHolder = true;
+                      hooked++;
                       log("hook installed: " + clsName + ".initHybrid");
                     }
                   } catch (e) {}
                 });
+                // Keep retrying (see main) until both are hooked; in apps
+                // without the Noise holder this just retries for ~10s.
+                if (hooked === holderCandidates.length) hookState.tigonHolder = true;
               }
               if (!hookState.tigonSetters) {
                 try {
                   var Dev = Java.use("com.crossapp.tigonhttp.TigonHttpClientConfig$Dev");
                   var setTrust = Dev.setTrustSandboxCertificates.overload("boolean");
                   setTrust.implementation = function () { return setTrust.call(this, true); };
+                  if (Dev.getTrustSandboxCertificates) {
+                    Dev.getTrustSandboxCertificates.overloads.forEach(function (ol) {
+                      ol.implementation = function () { return true; };
+                    });
+                  }
                   if (AGGRESSIVE) {
                     var Tls = Java.use("com.crossapp.tigonhttp.TigonHttpClientConfig$Tls");
                     var setVerify = Tls.setEnableCertificateVerificationWithProofOfPossession.overload("boolean");
                     setVerify.implementation = function () { return setVerify.call(this, false); };
+                    if (Tls.getEnableCertificateVerificationWithProofOfPossession) {
+                      Tls.getEnableCertificateVerificationWithProofOfPossession.overloads.forEach(function (ol) {
+                        ol.implementation = function () { return false; };
+                      });
+                    }
                   }
                   hookState.tigonSetters = true;
                   log("hook installed: Tigon config setters");
@@ -827,8 +844,7 @@ jobs:
             if (hookState.hucPinner) return;
             Java.perform(function () {
               var pinnerClasses = [
-                "com.facebook.tigon.tigonhuc.HucClient$CertificatePinner",
-                "com.facebook.tigon.tigonmnet.TigonMNSConfig"
+                "com.facebook.tigon.tigonhuc.HucClient$CertificatePinner"
               ];
               pinnerClasses.forEach(function (clsName) {
                 try {
