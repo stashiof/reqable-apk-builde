@@ -44,7 +44,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: tools_cache
-          key: reqable-apk-tools-v8-${{ runner.os }}-frida
+          key: reqable-apk-tools-v9-${{ runner.os }}-frida
 
       - name: Install Tools
         run: |
@@ -66,6 +66,10 @@ jobs:
           if [ ! -f tools_cache/apktool.jar ]; then
             wget -q -O tools_cache/apktool.jar https://github.com/iBotPeaches/Apktool/releases/download/v2.9.3/apktool_2.9.3.jar
           fi
+          chmod +x tools_cache/apkeep
+          for tool in APKEditor.jar uber-apk-signer.jar apktool.jar apkeep; do
+            test -s "tools_cache/$tool" || { echo "::error::tools_cache/$tool is missing or empty."; exit 1; }
+          done
 
       - name: Download & Merge APK
         env:
@@ -76,6 +80,8 @@ jobs:
           mkdir -p download_work
           cd download_work
           SUCCESS=0
+          ID="$(printf '%s' "$ID" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          test -n "$ID" || { echo "::error::app_identifier is empty."; exit 1; }
 
           is_valid_zip() {
             local f="$1"
@@ -93,26 +99,37 @@ jobs:
             SUCCESS=1
           else
             echo "Downloading by package name: $ID"
+            if ! [[ "$ID" =~ ^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$ ]]; then
+              echo "::error::'$ID' is not a valid package name or link."
+              exit 1
+            fi
             ../tools_cache/apkeep -a "$ID" -d apk-pure . || true
-            DL_CANDIDATE=$(find . -maxdepth 1 \( -name "*.apk" -o -name "*.xapk" -o -name "*.apks" \) | head -n1)
-            if [ -n "$DL_CANDIDATE" ] && is_valid_zip "$DL_CANDIDATE"; then
+            DL_CANDIDATE=""
+            while IFS= read -r -d '' candidate; do
+              if is_valid_zip "$candidate"; then
+                DL_CANDIDATE="$candidate"
+                break
+              fi
+            done < <(find . -maxdepth 1 -type f \( -name "*.apk" -o -name "*.xapk" -o -name "*.apks" \) -print0 | LC_ALL=C sort -z)
+            if [ -n "$DL_CANDIDATE" ]; then
               SUCCESS=1
             else
               rm -f ./*.apk ./*.xapk ./*.apks
-              curl -fskL -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" --max-time 120 "https://d.apkpure.net/b/APK/${ID}?version=latest" -o "apkpure_${ID}.apk" || true
+              curl -fsSL -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" --max-time 120 "https://d.apkpure.net/b/APK/${ID}?version=latest" -o "apkpure_${ID}.apk" || true
               if is_valid_zip "apkpure_${ID}.apk"; then SUCCESS=1; else rm -f "apkpure_${ID}.apk"; fi
             fi
           fi
 
           test "$SUCCESS" -eq 1 || { echo "::error::APK download failed."; exit 1; }
 
-          APKS_FILE=$(find . -name "*.apks" -o -name "*.xapk" | head -n1)
-          APK_COUNT=$(find . -name "*.apk" -o -name "downloaded_file" | wc -l)
+          APKS_FILE=$(find . -type f \( -name "*.apks" -o -name "*.xapk" \) | LC_ALL=C sort | head -n1)
+          mapfile -d '' APK_FILES < <(find . -type f -name "*.apk" -print0 | LC_ALL=C sort -z)
+          APK_COUNT=${#APK_FILES[@]}
 
           if [ -n "$APKS_FILE" ]; then
             java -Xmx5g -jar ../tools_cache/APKEditor.jar m -i "$APKS_FILE" -o ../base_app.apk
           elif [ "$APK_COUNT" -gt 1 ]; then
-            zip -q -r ../split_bundle.apks $(find . -name "*.apk")
+            zip -q -r ../split_bundle.apks "${APK_FILES[@]}"
             java -Xmx5g -jar ../tools_cache/APKEditor.jar m -i ../split_bundle.apks -o ../base_app.apk
           elif [ -f "downloaded_file" ]; then
             if unzip -l downloaded_file 2>/dev/null | grep -qE '\.apk($|[[:space:]])'; then
@@ -122,7 +139,10 @@ jobs:
               mv downloaded_file ../base_app.apk
             fi
           elif [ "$APK_COUNT" -eq 1 ]; then
-            find . -name "*.apk" -exec mv {} ../base_app.apk \;
+            mv "${APK_FILES[0]}" ../base_app.apk
+          else
+            echo "::error::No APK found after download."
+            exit 1
           fi
 
           cd ..
@@ -135,7 +155,7 @@ jobs:
         if: ${{ github.event.inputs.bypass_ssl == 'true' }}
         run: |
           set -e
-          AAPT2=$(find /usr/local/lib/android/sdk/build-tools -name "aapt2" 2>/dev/null | sort -V | tail -n1)
+          AAPT2=$(find /usr/local/lib/android/sdk/build-tools -type f -name "aapt2" 2>/dev/null | sort -V | tail -n1)
           ANDROID_JAR=$(find /usr/local/lib/android/sdk/platforms -name "android.jar" 2>/dev/null | sort -V | tail -n1)
           test -n "$AAPT2" || { echo "::error::aapt2 not found."; exit 1; }
           test -n "$ANDROID_JAR" || { echo "::error::android.jar not found."; exit 1; }
@@ -183,11 +203,22 @@ jobs:
           def dump(*args):
               return subprocess.run([aapt2, *args], capture_output=True, text=True).stdout
 
+          def summary(line):
+              path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if path:
+                  with open(path, "a", encoding="utf-8") as fh:
+                      fh.write(line + "\n")
+
           manifest = dump("dump", "xmltree", apk, "--file", "AndroidManifest.xml")
           m = re.search(r"networkSecurityConfig\(0x[0-9a-fA-F]+\)=@0x([0-9a-fA-F]+)", manifest)
           name_m = re.search(r"networkSecurityConfig\(0x[0-9a-fA-F]+\)=@xml/([^\s]+)", manifest)
           if not m and not name_m:
-              print("No networkSecurityConfig in the manifest; skipping the config replacement.")
+              # Adding a config here would require editing the binary manifest
+              # and resources.arsc, which is not safe to half-do in this step.
+              # The Frida/Tigon hooks below still apply; make the gap explicit.
+              print("::warning::No networkSecurityConfig in the manifest; network security config was NOT patched. "
+                    "Apps relying only on the platform default may still reject the Reqable CA unless the Frida hooks cover their TLS stack.")
+              summary("- Network security config: **not patched** (manifest has no networkSecurityConfig; Frida hooks still applied if enabled)")
               sys.exit(0)
 
           resources = dump("dump", "resources", apk)
@@ -208,7 +239,8 @@ jobs:
 
           target_paths = sorted(set(target_paths))
           if not target_paths:
-              print("Could not find the networkSecurityConfig file path; skipping.")
+              print("::warning::Manifest references a networkSecurityConfig but its file path could not be resolved; config was NOT patched.")
+              summary("- Network security config: **not patched** (referenced config file could not be resolved)")
               sys.exit(0)
 
           sig = re.compile(r"^META-INF/[^/]+\.(SF|RSA|DSA|EC)$|^META-INF/MANIFEST\.MF$")
@@ -222,8 +254,8 @@ jobs:
                   info.external_attr = item.external_attr
                   zout.writestr(info, data)
 
-          open("patched_paths.txt", "w").write("\n".join(target_paths))
           print("network_security_config replaced:", target_paths)
+          summary("- Network security config: patched to trust system + user CAs (" + ", ".join(target_paths) + ")")
           PYEOF
 
           if [ -f base_app_patched.apk ]; then
@@ -238,24 +270,47 @@ jobs:
         if: ${{ github.event.inputs.inject_frida == 'true' }}
         run: |
           set -e
+          if [ -z "${AAPT2:-}" ]; then
+            AAPT2=$(find /usr/local/lib/android/sdk/build-tools -type f -name "aapt2" 2>/dev/null | sort -V | tail -n1)
+            export AAPT2
+          fi
+          test -n "$AAPT2" || { echo "::error::aapt2 not found."; exit 1; }
 
-          # 1. Download Frida Gadget (arm64-v8a + armeabi-v7a)
+          # 1. Pick gadget ABIs from the APK's own native libraries.
+          # Injecting an arm gadget into an x86-only APK would crash at
+          # System.loadLibrary time, so fail clearly before patching.
+          mapfile -t APK_ABIS < <(unzip -Z1 base_app.apk | awk -F/ '$1 == "lib" && NF > 2 && $2 != "" {print $2}' | LC_ALL=C sort -u)
+          GADGET_ABIS=()
+          for abi in "${APK_ABIS[@]}"; do
+            case "$abi" in
+              arm64-v8a|armeabi-v7a) GADGET_ABIS+=("$abi") ;;
+            esac
+          done
+          if [ "${#APK_ABIS[@]}" -gt 0 ] && [ "${#GADGET_ABIS[@]}" -eq 0 ]; then
+            echo "::error::APK native ABIs (${APK_ABIS[*]}) are not supported by this workflow (arm64-v8a / armeabi-v7a only). Refusing to inject an incompatible Frida Gadget."
+            exit 1
+          fi
+          if [ "${#GADGET_ABIS[@]}" -eq 0 ]; then
+            echo "::warning::APK has no native libraries; injecting the arm64-v8a Frida Gadget (arm64 devices only)."
+            GADGET_ABIS=(arm64-v8a)
+          fi
+          echo "APK native ABIs: ${APK_ABIS[*]:-none}; gadget ABIs: ${GADGET_ABIS[*]}"
+          export GADGET_ABIS_CSV="$(IFS=,; echo "${GADGET_ABIS[*]}")"
+
+          # 2. Download only the needed Frida Gadget ABIs and write configs
           FRIDA_VER="16.5.7"
           rm -rf gadget_work
-          mkdir -p gadget_work/arm64-v8a gadget_work/armeabi-v7a
-
-          wget -q -O gadget_work/gadget-arm64.so.xz \
-            "https://github.com/frida/frida/releases/download/${FRIDA_VER}/frida-gadget-${FRIDA_VER}-android-arm64.so.xz"
-          unxz -f gadget_work/gadget-arm64.so.xz
-          mv gadget_work/gadget-arm64.so gadget_work/arm64-v8a/libfrida-gadget.so
-
-          wget -q -O gadget_work/gadget-arm.so.xz \
-            "https://github.com/frida/frida/releases/download/${FRIDA_VER}/frida-gadget-${FRIDA_VER}-android-arm.so.xz"
-          unxz -f gadget_work/gadget-arm.so.xz
-          mv gadget_work/gadget-arm.so gadget_work/armeabi-v7a/libfrida-gadget.so
-
-          # 2. Gadget config (script mode, loaded at startup)
-          for ABI in arm64-v8a armeabi-v7a; do
+          mkdir -p gadget_work
+          for ABI in "${GADGET_ABIS[@]}"; do
+            case "$ABI" in
+              arm64-v8a) FRIDA_ARCH=arm64 ;;
+              armeabi-v7a) FRIDA_ARCH=arm ;;
+            esac
+            mkdir -p "gadget_work/${ABI}"
+            wget -q -O "gadget_work/gadget-${ABI}.so.xz" \
+              "https://github.com/frida/frida/releases/download/${FRIDA_VER}/frida-gadget-${FRIDA_VER}-android-${FRIDA_ARCH}.so.xz"
+            unxz -f "gadget_work/gadget-${ABI}.so.xz"
+            mv "gadget_work/gadget-${ABI}.so" "gadget_work/${ABI}/libfrida-gadget.so"
             cat > "gadget_work/${ABI}/libfrida-gadget.config.so" << 'EOF'
           {
             "interaction": {
@@ -273,6 +328,15 @@ jobs:
 
           function log(msg) { console.log("[Reqable-Bypass] " + msg); }
 
+          // Hooks are installed at most once; retries only redo failed parts.
+          var hookState = {
+            genericTrust: false,
+            hucPinner: false,
+            tigonHolder: false,
+            tigonSetters: false
+          };
+          var trustManagerClass = null;
+
           function patchConfig(cfg) {
             if (!cfg) return;
             try { cfg.setForceHttp2(true); } catch (e) {}
@@ -287,46 +351,59 @@ jobs:
           //    com.crossapp.tigonhttp.TigonHttpClient$TigonHttpClientServiceHolder
           //    .initHybrid(TigonHttpClientConfig, ...)
           function hookTigon() {
-            var ok = false;
             Java.perform(function () {
-              try {
-                const Holder = Java.use("com.crossapp.tigonhttp.TigonHttpClient$TigonHttpClientServiceHolder");
-                Holder.initHybrid.overloads.forEach(function (ol) {
-                  ol.implementation = function () {
-                    patchConfig(arguments[0]);
-                    return ol.apply(this, arguments);
-                  };
-                });
-                ok = true;
-                log("TigonHttpClientServiceHolder.initHybrid hooked");
-              } catch (e) {
-                log("Tigon holder hook failed: " + e);
+              if (!hookState.tigonHolder) {
+                try {
+                  const Holder = Java.use("com.crossapp.tigonhttp.TigonHttpClient$TigonHttpClientServiceHolder");
+                  Holder.initHybrid.overloads.forEach(function (ol) {
+                    ol.implementation = function () {
+                      patchConfig(arguments[0]);
+                      return ol.apply(this, arguments);
+                    };
+                  });
+                  hookState.tigonHolder = true;
+                  log("TigonHttpClientServiceHolder.initHybrid hooked");
+                } catch (e) {
+                  log("Tigon holder hook failed: " + e);
+                }
               }
               // Force the flags even if something sets them back later.
-              try {
-                const Dev = Java.use("com.crossapp.tigonhttp.TigonHttpClientConfig$Dev");
-                Dev.setTrustSandboxCertificates.implementation = function () {
-                  return this.setTrustSandboxCertificates(true);
-                };
-                const Tls = Java.use("com.crossapp.tigonhttp.TigonHttpClientConfig$Tls");
-                Tls.setEnableCertificateVerificationWithProofOfPossession.implementation = function () {
-                  return this.setEnableCertificateVerificationWithProofOfPossession(false);
-                };
-                const Cfg = Java.use("com.crossapp.tigonhttp.TigonHttpClientConfig");
-                Cfg.setForceHttp2.implementation = function () {
-                  return this.setForceHttp2(true);
-                };
-                Cfg.setEnableNoiseGate.implementation = function () {
-                  return this.setEnableNoiseGate(false);
-                };
-              } catch (e) {}
+              // Call the original overload directly: calling this.<method>
+              // from inside its own implementation recurses infinitely.
+              if (!hookState.tigonSetters) {
+                try {
+                  const Dev = Java.use("com.crossapp.tigonhttp.TigonHttpClientConfig$Dev");
+                  const setTrust = Dev.setTrustSandboxCertificates.overload("boolean");
+                  setTrust.implementation = function () {
+                    return setTrust.call(this, true);
+                  };
+                  const Tls = Java.use("com.crossapp.tigonhttp.TigonHttpClientConfig$Tls");
+                  const setVerify = Tls.setEnableCertificateVerificationWithProofOfPossession.overload("boolean");
+                  setVerify.implementation = function () {
+                    return setVerify.call(this, false);
+                  };
+                  const Cfg = Java.use("com.crossapp.tigonhttp.TigonHttpClientConfig");
+                  const setHttp2 = Cfg.setForceHttp2.overload("boolean");
+                  setHttp2.implementation = function () {
+                    return setHttp2.call(this, true);
+                  };
+                  const setNoise = Cfg.setEnableNoiseGate.overload("boolean");
+                  setNoise.implementation = function () {
+                    return setNoise.call(this, false);
+                  };
+                  hookState.tigonSetters = true;
+                } catch (e) {
+                  log("Tigon setter hooks failed: " + e);
+                }
+              }
             });
-            return ok;
+            return hookState.tigonHolder;
           }
 
           // B. HucClient pinning: the real method is
           //    checkCertificates(String, Certificate[]), not checkServerTrusted.
           function hookHucPinner() {
+            if (hookState.hucPinner) return;
             Java.perform(function () {
               try {
                 const Pinner = Java.use("com.facebook.tigon.tigonhuc.HucClient$CertificatePinner");
@@ -335,6 +412,7 @@ jobs:
                     log("HucClient CertificatePinner.checkCertificates bypassed");
                   };
                 });
+                hookState.hucPinner = true;
                 log("HucClient CertificatePinner hooked");
               } catch (e) {
                 log("HucClient CertificatePinner hook failed: " + e);
@@ -344,37 +422,49 @@ jobs:
 
           // C. Generic TrustManager / SSLContext bypass (fallback for Java TLS)
           function hookGenericTrust() {
+            if (hookState.genericTrust) return;
+            hookState.genericTrust = true;
             Java.perform(function () {
               try {
                 const ArrayList = Java.use("java.util.ArrayList");
                 const TMImpl = Java.use("com.android.org.conscrypt.TrustManagerImpl");
                 if (TMImpl.checkTrustedRecursive) {
-                  TMImpl.checkTrustedRecursive.implementation = function () {
-                    return ArrayList.$new();
-                  };
+                  TMImpl.checkTrustedRecursive.overloads.forEach(function (ol) {
+                    ol.implementation = function () {
+                      return ArrayList.$new();
+                    };
+                  });
                 }
               } catch (e) {}
               try {
                 const X509TM = Java.use("javax.net.ssl.X509TrustManager");
                 const SSLContext = Java.use("javax.net.ssl.SSLContext");
-                const TrustManager = Java.registerClass({
-                  implements: [X509TM],
-                  methods: {
-                    checkClientTrusted: function () {},
-                    checkServerTrusted: function () {},
-                    getAcceptedIssuers: function () {
-                      return Java.array("java.security.cert.X509Certificate", []);
-                    }
-                  },
-                  name: "com.reqable.bypass.TrustManager"
-                });
-                const tms = [TrustManager.$new()];
-                SSLContext.init.overload(
+                if (!trustManagerClass) {
+                  try {
+                    // Reuse the class if a script reload already registered it.
+                    trustManagerClass = Java.use("com.reqable.bypass.TrustManager");
+                  } catch (e) {
+                    trustManagerClass = Java.registerClass({
+                      implements: [X509TM],
+                      methods: {
+                        checkClientTrusted: function () {},
+                        checkServerTrusted: function () {},
+                        getAcceptedIssuers: function () {
+                          return Java.array("java.security.cert.X509Certificate", []);
+                        }
+                      },
+                      name: "com.reqable.bypass.TrustManager"
+                    });
+                  }
+                }
+                const tms = [trustManagerClass.$new()];
+                const initOverload = SSLContext.init.overload(
                   "[Ljavax.net.ssl.KeyManager;",
                   "[Ljavax.net.ssl.TrustManager;",
                   "java.security.SecureRandom"
-                ).implementation = function (km, tm, sr) {
-                  this.init(km, tms, sr);
+                );
+                initOverload.implementation = function (km, tm, sr) {
+                  return initOverload.call(this, km, tms, sr);
                 };
                 log("SSLContext TrustManager bypassed");
               } catch (e) {}
@@ -388,7 +478,8 @@ jobs:
           function main() {
             hookGenericTrust();
             hookHucPinner();
-            if (!hookTigon() && attempts++ < 20) {
+            hookTigon();
+            if ((!hookState.tigonHolder || !hookState.hucPinner) && attempts++ < 20) {
               setTimeout(main, 250);
             }
           }
@@ -396,7 +487,7 @@ jobs:
 
           JSEOF
 
-          for ABI in arm64-v8a armeabi-v7a; do
+          for ABI in "${GADGET_ABIS[@]}"; do
             cp gadget_work/bypass.js "gadget_work/${ABI}/libfrida-gadget.script.so"
           done
 
@@ -423,45 +514,78 @@ jobs:
               capture_output=True, text=True
           ).stdout
 
-          launcher = None
-          # Parse the MAIN + LAUNCHER activity name
-          # aapt2 dump badging is the reliable source
+          # aapt2 dump badging is the reliable source for package + launcher
           badging = subprocess.run(
               [aapt2, "dump", "badging", "base_app.apk"],
               capture_output=True, text=True
           ).stdout
+
+          package = None
+          pkg_m = re.search(r"^package: name='([^']+)'", badging, re.M)
+          if pkg_m:
+              package = pkg_m.group(1)
+
+          launcher = None
           m = re.search(r"launchable-activity:\s+name='([^']+)'", badging)
           if m:
               launcher = m.group(1)
               print("Launcher activity:", launcher)
 
+          def resolve_class(name):
+              # Manifest names may be relative to the package: ".MyApp" or "MyApp".
+              if not name:
+                  return None
+              if name.startswith("."):
+                  return (package + name) if package else name[1:]
+              if "." not in name and package:
+                  return package + "." + name
+              return name
+
+          def parse_application_class(xmltree):
+              # Direct attributes of <application> come before its first child
+              # element in aapt2 xmltree output. Stop there so an Activity's
+              # android:name is never mistaken for the Application class.
+              lines = xmltree.splitlines()
+              for i, line in enumerate(lines):
+                  am = re.match(r"^(\s*)E: application\b", line)
+                  if not am:
+                      continue
+                  app_indent = len(am.group(1))
+                  for child in lines[i + 1:]:
+                      cm = re.match(r"^(\s*)E: ", child)
+                      if cm:
+                          break
+                      nm = re.search(r'A: android:name\([^)]*\)="([^"]+)"', child)
+                      if nm:
+                          return nm.group(1)
+                  return None
+              return None
+
           # Prefer the Application class: loading the gadget in
           # attachBaseContext happens before Tigon/network init, whereas
           # launcher Activity.onCreate is far too late (hooks miss init).
-          app_m = re.search(
-              r"E: application\b.*?A: android:name\([^)]*\)=\"([^\"]+)\"",
-              manifest, re.S)
-          if app_m:
-              launcher = app_m.group(1)
-              print("Application class (gadget injection target):", launcher)
-
-          if not launcher:
-              print("::error:: Could not find the launcher activity; cannot inject Frida.")
+          app_class = resolve_class(parse_application_class(manifest))
+          launcher = resolve_class(launcher)
+          target_class = app_class or launcher
+          if app_class:
+              print("Application class (gadget injection target):", app_class)
+          if not target_class:
+              print("::error:: Could not find an Application class or launcher activity; cannot inject Frida.")
               sys.exit(1)
 
           # Find the matching smali under dec/ (dec/smali, dec/smali_classes2, ...)
-          launcher_rel = launcher.replace(".", "/") + ".smali"
+          target_rel = target_class.replace(".", "/") + ".smali"
           smali_dirs = sorted(d for d in glob.glob("dec/smali*") if os.path.isdir(d))
           target_smali = None
           # 1) exact path under a smali root
           for sd in smali_dirs:
-              candidate = os.path.join(sd, launcher_rel)
+              candidate = os.path.join(sd, target_rel)
               if os.path.exists(candidate):
                   target_smali = candidate
                   break
           # 2) recursive suffix match anywhere under dec/
           if not target_smali:
-              suffix = "/" + launcher_rel
+              suffix = "/" + target_rel
               for root, _, files in os.walk("dec"):
                   for f in files:
                       fp = os.path.join(root, f)
@@ -472,7 +596,7 @@ jobs:
                       break
           # 3) fallback: any Activity subclass (superclass name contains Activity)
           if not target_smali:
-              pkg_prefix = "/".join(launcher.split(".")[:2]) + "/"
+              pkg_prefix = "/".join((target_class or package or "").split(".")[:2]) + "/"
               super_re = re.compile(r"^\.super\s+L[^;\s]*Activity;", re.M)
               candidates = []
               for root, _, files in os.walk("dec"):
@@ -514,13 +638,26 @@ jobs:
 
           def patch_method(text, name, sig):
               # Insert loadLibrary at the start of name+sig, handling
-              # .locals/.registers and leading .param/.annotation directives.
+              # .locals/.registers and leading .param/.annotation blocks.
               lines = text.splitlines(True)
               for i, line in enumerate(lines):
                   if line.startswith(".method") and (name + sig) in line:
                       insert_at = None
+                      block_depth = 0
                       for j in range(i + 1, min(len(lines), i + 80)):
                           stripped = lines[j].strip()
+                          if stripped.startswith(".end annotation") or stripped.startswith(".end param"):
+                              block_depth = max(0, block_depth - 1)
+                              if block_depth == 0 and insert_at is not None:
+                                  insert_at = j + 1
+                              continue
+                          if block_depth > 0:
+                              if stripped.startswith(".annotation") or stripped.startswith(".param"):
+                                  block_depth += 1
+                              continue
+                          if stripped.startswith(".annotation") or stripped.startswith(".param"):
+                              block_depth = 1
+                              continue
                           lm = re.match(r"\.(locals|registers)\s+(\d+)$", stripped)
                           if lm:
                               kind, n = lm.group(1), int(lm.group(2))
@@ -544,50 +681,53 @@ jobs:
                       return "".join(lines)
               return None
 
-          patched = patch_method(text, "attachBaseContext", "(Landroid/content/Context;)V")
-          if patched is not None:
-              text = patched
-              print("loadLibrary(\"frida-gadget\") inserted in attachBaseContext")
+          if '"frida-gadget"' in text:
+              print("Frida Gadget loadLibrary already present; skipping smali injection.")
           else:
-              patched = patch_method(text, "onCreate", "(Landroid/os/Bundle;)V")
+              patched = patch_method(text, "attachBaseContext", "(Landroid/content/Context;)V")
               if patched is not None:
                   text = patched
-                  print("loadLibrary(\"frida-gadget\") inserted in onCreate")
+                  print("loadLibrary(\"frida-gadget\") inserted in attachBaseContext")
               else:
-                  # Neither method exists: create onCreate that loads the
-                  # gadget and delegates to the superclass.
-                  sm = re.search(r"^\.super\s+(L[^;\s]+;)", text, re.M)
-                  if not sm:
-                      print("::error:: Target class has no .super; cannot create the injection method.")
-                      sys.exit(1)
-                  new_method = (
-                      "\n.method protected attachBaseContext(Landroid/content/Context;)V\n"
-                      "    .locals 1\n"
-                      + inject
-                      + "    invoke-super {p0, p1}, " + sm.group(1)
-                      + "->attachBaseContext(Landroid/content/Context;)V\n"
-                      "    return-void\n"
-                      ".end method\n"
-                  )
-                  text = text.rstrip() + "\n" + new_method
-                  print("✅ created attachBaseContext with loadLibrary(\"frida-gadget\")")
+                  patched = patch_method(text, "onCreate", "(Landroid/os/Bundle;)V")
+                  if patched is not None:
+                      text = patched
+                      print("loadLibrary(\"frida-gadget\") inserted in onCreate")
+                  else:
+                      # Neither method exists: create attachBaseContext that
+                      # loads the gadget and delegates to the superclass.
+                      sm = re.search(r"^\.super\s+(L[^;\s]+;)", text, re.M)
+                      if not sm:
+                          print("::error:: Target class has no .super; cannot create the injection method.")
+                          sys.exit(1)
+                      new_method = (
+                          "\n.method protected attachBaseContext(Landroid/content/Context;)V\n"
+                          "    .locals 1\n"
+                          + inject
+                          + "    invoke-super {p0, p1}, " + sm.group(1)
+                          + "->attachBaseContext(Landroid/content/Context;)V\n"
+                          "    return-void\n"
+                          ".end method\n"
+                      )
+                      text = text.rstrip() + "\n" + new_method
+                      print("Created attachBaseContext with loadLibrary(\"frida-gadget\")")
           open(target_smali, "w", encoding="utf-8").write(text)
 
-          # Copy gadget files to dec/lib/<abi>/ (only ABIs present in the APK)
-          import zipfile as _zf
-          try:
-              _present = sorted({n.split("/")[1] for n in _zf.ZipFile("base_app.apk").namelist() if n.startswith("lib/") and len(n.split("/")) > 2})
-          except Exception:
-              _present = []
-          _abis = [a for a in _present if a in ("arm64-v8a", "armeabi-v7a")] or ["arm64-v8a"]
-          print("APK native ABIs:", _present, "gadget ABIs:", _abis)
+          # Copy gadget files to dec/lib/<abi>/ for the ABIs chosen and
+          # validated against the APK's native ABIs in the shell step.
+          _abis = [a for a in os.environ.get("GADGET_ABIS_CSV", "").split(",") if a]
+          if not _abis:
+              print("::error::GADGET_ABIS_CSV is empty; cannot copy Frida Gadget.")
+              sys.exit(1)
+          print("Gadget ABIs:", _abis)
           for abi in _abis:
               src_dir = f"gadget_work/{abi}"
               if not os.path.isdir(src_dir):
-                  continue
+                  print(f"::error::Gadget files for {abi} were not downloaded.")
+                  sys.exit(1)
               dst_dir = os.path.join("dec", "lib", abi)
               os.makedirs(dst_dir, exist_ok=True)
-              for fn in os.listdir(src_dir):
+              for fn in sorted(os.listdir(src_dir)):
                   shutil.copy2(os.path.join(src_dir, fn), os.path.join(dst_dir, fn))
               print(f"Copied gadget for {abi}")
 
@@ -615,7 +755,7 @@ jobs:
         run: |
           set -e
           python3 - << 'PYEOF'
-          import struct, zipfile, shutil
+          import struct, sys, zipfile, shutil
 
           # Minimal binary-XML (AXML) patcher: find the application
           # element's extractNativeLibs attribute and set it to true.
@@ -627,11 +767,15 @@ jobs:
           def u32(b, o): return struct.unpack_from("<I", b, o)[0]
 
           # string pool
-          assert u16(axml, 0) == 0x0003, "not AXML"
+          if u16(axml, 0) != 0x0003:
+              print("::error::AndroidManifest.xml is not binary XML (AXML).")
+              sys.exit(1)
           off = u16(axml, 2)
           strings = []
           while off < len(axml):
               ctype, hsize, size = u16(axml, off), u16(axml, off+2), u32(axml, off+4)
+              if size <= 0:
+                  break
               if ctype == 0x0001:  # string pool
                   count, flags = u32(axml, off+8), u32(axml, off+16)
                   starts = u32(axml, off+20)
@@ -652,7 +796,14 @@ jobs:
                           strings.append(axml[so:so+2*ln].decode("utf-16-le", "replace"))
                   break
               off += size
-          assert strings, "no string pool"
+          if not strings:
+              print("::error::No string pool in AndroidManifest.xml.")
+              sys.exit(1)
+          if "extractNativeLibs" not in strings:
+              # Absent attribute means Android defaults extractNativeLibs
+              # to true, which is what the gadget needs. Nothing to patch.
+              print("extractNativeLibs not present in manifest; Android defaults it to true, skipping.")
+              sys.exit(0)
           target = strings.index("extractNativeLibs")
 
           patched = 0
@@ -673,7 +824,9 @@ jobs:
                           patched += 1
               off += size
           print("extractNativeLibs attributes patched:", patched)
-          assert patched >= 1, "extractNativeLibs attribute not found"
+          if patched == 0:
+              print("extractNativeLibs not set on the application element; Android defaults it to true, skipping.")
+              sys.exit(0)
 
           with zipfile.ZipFile("base_app.apk") as zin, \
                zipfile.ZipFile("base_app_extract.apk", "w") as zout:
@@ -688,7 +841,20 @@ jobs:
           PYEOF
           unzip -tqq base_app.apk
 
-      # Sign and upload
+      # Align before signing: the zip rewrites above can break stored-file
+      # alignment, and aligning after signing would invalidate the signature.
+      - name: Zipalign APK
+        run: |
+          set -e
+          ZIPALIGN=$(find /usr/local/lib/android/sdk/build-tools -type f -name "zipalign" 2>/dev/null | sort -V | tail -n1)
+          if [ -n "$ZIPALIGN" ]; then
+            "$ZIPALIGN" -f -p 4 base_app.apk base_app_aligned.apk
+            mv base_app_aligned.apk base_app.apk
+            echo "APK zipaligned with $ZIPALIGN"
+          else
+            echo "::warning::zipalign not found; relying on uber-apk-signer's built-in alignment."
+          fi
+
       - name: Sign & Verify APK
         env:
           KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -703,15 +869,82 @@ jobs:
             echo "$KS_B64" | base64 -d > custom_release.keystore
             KEY_P="${KS_KEY_PASS:-$KS_PASS}"
             java -Xmx2g -jar tools_cache/uber-apk-signer.jar -a base_app.apk -o output_signed/ --ks custom_release.keystore --ksAlias "$KS_ALIAS" --ksPass "$KS_PASS" --ksKeyPass "$KEY_P"
+            rm -f custom_release.keystore
           else
             java -Xmx2g -jar tools_cache/uber-apk-signer.jar -a base_app.apk -o output_signed/
           fi
 
-          FINAL_APK=$(find output_signed -name "*.apk" | head -n1)
-          test -s "$FINAL_APK" || { echo "::error::Signed APK not found."; exit 1; }
+          FINAL_APK=$(find output_signed -type f -name "*.apk" | LC_ALL=C sort | head -n1)
+          test -n "$FINAL_APK" && test -s "$FINAL_APK" || { echo "::error::Signed APK not found."; exit 1; }
           unzip -tqq "$FINAL_APK" || { echo "::error::Signed APK is corrupted."; exit 1; }
           java -Xmx2g -jar tools_cache/uber-apk-signer.jar -a "$FINAL_APK" --onlyVerify
           echo "Signature verification passed."
+
+      # Static post-build checks only (no emulator): badging parses, the
+      # gadget/config/script are really inside, and the size is reported.
+      - name: Verify Final APK (static checks)
+        env:
+          INJECT_FRIDA: ${{ github.event.inputs.inject_frida }}
+        run: |
+          set -e
+          FINAL_APK=$(find output_signed -type f -name "*.apk" | LC_ALL=C sort | head -n1)
+          test -n "$FINAL_APK" && test -s "$FINAL_APK" || { echo "::error::Signed APK not found."; exit 1; }
+          unzip -tqq "$FINAL_APK"
+
+          PACKAGE="unknown"
+          AAPT2=$(find /usr/local/lib/android/sdk/build-tools -type f -name "aapt2" 2>/dev/null | sort -V | tail -n1)
+          if [ -n "$AAPT2" ]; then
+            BADGING=$("$AAPT2" dump badging "$FINAL_APK")
+            printf '%s\n' "$BADGING" | head -n 5
+            PACKAGE=$(printf '%s\n' "$BADGING" | sed -n "s/^package: name='\([^']*\)'.*/\1/p" | head -n1)
+            test -n "$PACKAGE" || { echo "::error::aapt2 dump badging did not report a package name."; exit 1; }
+          else
+            echo "::warning::aapt2 not found; skipping badging check."
+          fi
+
+          ZIPALIGN=$(find /usr/local/lib/android/sdk/build-tools -type f -name "zipalign" 2>/dev/null | sort -V | tail -n1)
+          if [ -n "$ZIPALIGN" ]; then
+            "$ZIPALIGN" -c 4 "$FINAL_APK" || echo "::warning::Final APK is not 4-byte zipaligned."
+          fi
+
+          FINAL_APK="$FINAL_APK" PACKAGE="$PACKAGE" INJECT_FRIDA="$INJECT_FRIDA" python3 - << 'PYEOF'
+          import os, sys, zipfile
+
+          apk = os.environ["FINAL_APK"]
+          inject = os.environ.get("INJECT_FRIDA") == "true"
+          with zipfile.ZipFile(apk) as z:
+              names = z.namelist()
+              gadget_abis = sorted({n.split("/")[1] for n in names
+                                    if n.startswith("lib/") and n.endswith("/libfrida-gadget.so")})
+              if inject:
+                  if not gadget_abis:
+                      print("::error::Frida Gadget missing from final APK.")
+                      sys.exit(1)
+                  for abi in gadget_abis:
+                      for suffix in ("libfrida-gadget.config.so", "libfrida-gadget.script.so"):
+                          entry = f"lib/{abi}/{suffix}"
+                          if entry not in names:
+                              print(f"::error::{entry} missing from final APK.")
+                              sys.exit(1)
+                      if b"Reqable-Bypass" not in z.read(f"lib/{abi}/libfrida-gadget.script.so"):
+                          print(f"::error::Bypass script for {abi} looks wrong.")
+                          sys.exit(1)
+                  print("Frida Gadget + config + script present for:", ", ".join(gadget_abis))
+              else:
+                  print("Frida injection disabled; gadget check skipped.")
+
+          size = os.path.getsize(apk)
+          print(f"Final APK: {apk} ({size} bytes, {size / 1048576:.2f} MiB)")
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as fh:
+                  fh.write("## Reqable APK build\n\n")
+                  fh.write(f"- Package: `{os.environ.get('PACKAGE', 'unknown')}`\n")
+                  fh.write(f"- Final APK: `{os.path.basename(apk)}`\n")
+                  fh.write(f"- Size: {size} bytes ({size / 1048576:.2f} MiB)\n")
+                  fh.write(f"- Frida Gadget ABIs: {', '.join(gadget_abis) if gadget_abis else 'none'}\n")
+          PYEOF
+          echo "Static verification passed for $PACKAGE."
 
       - name: Upload Final APK
         uses: actions/upload-artifact@v4
@@ -720,4 +953,3 @@ jobs:
           path: output_signed/*.apk
           compression-level: 0
           if-no-files-found: error
-
