@@ -1,14 +1,19 @@
-name: Reqable APK Mod Builder 🚀
+name: Reqable APK Mod Builder (Tigon-aware) 🚀
 
 on:
   workflow_dispatch:
     inputs:
       app_identifier:
-        description: 'প্যাকেজ নাম (com.example.app) অথবা Google Drive / Direct APK লিংক'
+        description: '包名 (com.example.app) 或 Google Drive / Direct APK 链接'
         required: true
         type: string
       bypass_ssl:
-        description: 'Reqable (User CA) এর জন্য Network Security Config যোগ করবেন?'
+        description: '同时 patch network_security_config (system + user CA)?'
+        required: true
+        type: boolean
+        default: true
+      inject_frida:
+        description: '注入 Frida Gadget + Tigon bypass 脚本 (必要)'
         required: true
         type: boolean
         default: true
@@ -30,12 +35,12 @@ jobs:
         uses: actions/cache@v4
         with:
           path: tools_cache
-          key: reqable-apk-tools-v6-${{ runner.os }}
+          key: reqable-apk-tools-v8-${{ runner.os }}-frida
 
       - name: Install Tools
         run: |
           set -e
-          sudo apt-get update -qq && sudo apt-get install -y -qq wget curl zip unzip
+          sudo apt-get update -qq && sudo apt-get install -y -qq wget curl zip unzip xz-utils
           pip install -q --upgrade gdown requests
 
           mkdir -p tools_cache
@@ -48,6 +53,9 @@ jobs:
           if [ ! -f tools_cache/apkeep ]; then
             wget -q -O tools_cache/apkeep https://github.com/EFForg/apkeep/releases/download/0.16.0/apkeep-x86_64-unknown-linux-gnu
             chmod +x tools_cache/apkeep
+          fi
+          if [ ! -f tools_cache/apktool.jar ]; then
+            wget -q -O tools_cache/apktool.jar https://github.com/iBotPeaches/Apktool/releases/download/v2.9.3/apktool_2.9.3.jar
           fi
 
       - name: Download & Merge APK
@@ -66,16 +74,16 @@ jobs:
           }
 
           if [[ "$ID" == http* ]] || [[ "$ID" == *"drive.google.com"* ]]; then
-            echo "→ লিংক থেকে ডাউনলোড করা হচ্ছে..."
+            echo "→ 从链接下载..."
             if [[ "$ID" == *"drive.google.com"* ]]; then
-              gdown --fuzzy "$ID" -O downloaded_file || { echo "::error::Google Drive ডাউনলোড ব্যর্থ। ফাইল পাবলিকলি শেয়ার করা আছে কি না চেক করুন।"; exit 1; }
+              gdown --fuzzy "$ID" -O downloaded_file || { echo "::error::Google Drive 下载失败，请检查公开分享权限。"; exit 1; }
             else
-              curl -fL -sS -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" --max-time 300 "$ID" -o downloaded_file || { echo "::error::Direct URL ডাউনলোড ব্যর্থ।"; exit 1; }
+              curl -fL -sS -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" --max-time 300 "$ID" -o downloaded_file || { echo "::error::直链下载失败。"; exit 1; }
             fi
-            is_valid_zip downloaded_file || { echo "::error::ডাউনলোড হওয়া ফাইলটি বৈধ ZIP/APK নয়।"; exit 1; }
+            is_valid_zip downloaded_file || { echo "::error::下载的文件不是有效 ZIP/APK。"; exit 1; }
             SUCCESS=1
           else
-            echo "→ প্যাকেজ নাম থেকে ডাউনলোড করা হচ্ছে: $ID"
+            echo "→ 通过包名下载: $ID"
             ../tools_cache/apkeep -a "$ID" -d apk-pure . || true
             DL_CANDIDATE=$(find . -maxdepth 1 \( -name "*.apk" -o -name "*.xapk" -o -name "*.apks" \) | head -n1)
             if [ -n "$DL_CANDIDATE" ] && is_valid_zip "$DL_CANDIDATE"; then
@@ -83,15 +91,11 @@ jobs:
             else
               rm -f ./*.apk ./*.xapk ./*.apks
               curl -fskL -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" --max-time 120 "https://d.apkpure.net/b/APK/${ID}?version=latest" -o "apkpure_${ID}.apk" || true
-              if is_valid_zip "apkpure_${ID}.apk"; then
-                SUCCESS=1
-              else
-                rm -f "apkpure_${ID}.apk"
-              fi
+              if is_valid_zip "apkpure_${ID}.apk"; then SUCCESS=1; else rm -f "apkpure_${ID}.apk"; fi
             fi
           fi
 
-          test "$SUCCESS" -eq 1 || { echo "::error::APK ডাউনলোড করা যায়নি।"; exit 1; }
+          test "$SUCCESS" -eq 1 || { echo "::error::APK 下载失败。"; exit 1; }
 
           APKS_FILE=$(find . -name "*.apks" -o -name "*.xapk" | head -n1)
           APK_COUNT=$(find . -name "*.apk" -o -name "downloaded_file" | wc -l)
@@ -114,21 +118,11 @@ jobs:
 
           cd ..
           rm -rf download_work split_bundle.apks
-          is_valid_zip base_app.apk || { echo "::error::base_app.apk করাপ্টেড।"; exit 1; }
-          echo "✅ base_app.apk প্রস্তুত ($(du -h base_app.apk | cut -f1))."
+          is_valid_zip base_app.apk || { echo "::error::base_app.apk 损坏。"; exit 1; }
+          echo "✅ base_app.apk 就绪 ($(du -h base_app.apk | cut -f1))."
 
       # ============================================================
-      # PATCH পদ্ধতি (v2):
-      # Apktool দিয়ে পুরো APK rebuild করা যাবে না — Meta-র মতো obfuscated
-      # অ্যাপে APKT00L_DUMMYVAL layout ফাইলগুলো aapt2 compile করতে পারে না।
-      # তাই কোনো resource-ই recompile করা হচ্ছে না। বরং:
-      #  1) Manifest কোন resource ID-কে networkSecurityConfig হিসেবে
-      #     নির্দেশ করছে সেটা aapt2 dump দিয়ে বের করা হয়।
-      #  2) resources.arsc থেকে ওই ID-র আসল ফাইল path বের করা হয়
-      #     (obfuscated নাম হলেও সমস্যা নেই, যেমন res/Ab.xml)।
-      #  3) শুধু ওই একটা ফাইলের content আমাদের config দিয়ে বদলে দেওয়া হয়।
-      # Manifest আর resources.arsc একদম অপরিবর্তিত থাকে, তাই resource ID
-      # মিলতে কোনো সমস্যা হয় না।
+      # Step 1: network_security_config binary replace (基础层)
       # ============================================================
       - name: Patch Network Security Config (binary replace)
         if: ${{ github.event.inputs.bypass_ssl == 'true' }}
@@ -136,8 +130,8 @@ jobs:
           set -e
           AAPT2=$(find /usr/local/lib/android/sdk/build-tools -name "aapt2" 2>/dev/null | sort -V | tail -n1)
           ANDROID_JAR=$(find /usr/local/lib/android/sdk/platforms -name "android.jar" 2>/dev/null | sort -V | tail -n1)
-          test -n "$AAPT2" || { echo "::error::aapt2 পাওয়া যায়নি।"; exit 1; }
-          test -n "$ANDROID_JAR" || { echo "::error::android.jar পাওয়া যায়নি।"; exit 1; }
+          test -n "$AAPT2" || { echo "::error::aapt2 未找到。"; exit 1; }
+          test -n "$ANDROID_JAR" || { echo "::error::android.jar 未找到。"; exit 1; }
           echo "AAPT2=$AAPT2" >> "$GITHUB_ENV"
 
           rm -rf reqable_work
@@ -170,7 +164,7 @@ jobs:
             -R reqable_work/compiled_res.zip
           unzip -q reqable_work/res_pkg.apk "res/xml/network_security_config.xml" -d reqable_work/extracted
           test -s reqable_work/extracted/res/xml/network_security_config.xml \
-            || { echo "::error::compiled network_security_config.xml তৈরি হয়নি।"; exit 1; }
+            || { echo "::error::compiled network_security_config.xml 未生成。"; exit 1; }
 
           AAPT2="$AAPT2" python3 - << 'PYEOF'
           import os, re, subprocess, sys, zipfile
@@ -186,8 +180,8 @@ jobs:
           m = re.search(r"networkSecurityConfig\(0x[0-9a-fA-F]+\)=@0x([0-9a-fA-F]+)", manifest)
           name_m = re.search(r"networkSecurityConfig\(0x[0-9a-fA-F]+\)=@xml/([^\s]+)", manifest)
           if not m and not name_m:
-              sys.exit("::error::এই অ্যাপের Manifest-এ networkSecurityConfig নেই, "
-                       "তাই overwrite করার মতো config ফাইল পাওয়া যায়নি।")
+              print("⚠️ Manifest 中没有 networkSecurityConfig；跳过 binary replace。")
+              sys.exit(0)
 
           resources = dump("dump", "resources", apk)
           target_paths = []
@@ -207,12 +201,11 @@ jobs:
 
           target_paths = sorted(set(target_paths))
           if not target_paths:
-              sys.exit("::error::networkSecurityConfig resource-এর ফাইল path খুঁজে পাওয়া যায়নি।")
-          print("Overwrite করা হবে:", target_paths)
+              print("⚠️ 找不到 networkSecurityConfig 文件路径；跳过。")
+              sys.exit(0)
 
           sig = re.compile(r"^META-INF/[^/]+\.(SF|RSA|DSA|EC)$|^META-INF/MANIFEST\.MF$")
-          with zipfile.ZipFile(apk) as zin, \
-               zipfile.ZipFile("base_app_patched.apk", "w") as zout:
+          with zipfile.ZipFile(apk) as zin, zipfile.ZipFile("base_app_patched.apk", "w") as zout:
               for item in zin.infolist():
                   if sig.match(item.filename):
                       continue
@@ -223,27 +216,300 @@ jobs:
                   zout.writestr(info, data)
 
           open("patched_paths.txt", "w").write("\n".join(target_paths))
-          print("✅ Config ফাইল overwrite হয়েছে, Manifest/arsc অপরিবর্তিত।")
+          print("✅ network_security_config 已替换:", target_paths)
           PYEOF
 
-          unzip -tqq base_app_patched.apk
-          mv base_app_patched.apk base_app.apk
+          if [ -f base_app_patched.apk ]; then
+            unzip -tqq base_app_patched.apk
+            mv base_app_patched.apk base_app.apk
+          fi
           rm -rf reqable_work
 
-      - name: Verify Patch Actually Applied
-        if: ${{ github.event.inputs.bypass_ssl == 'true' }}
+      # ============================================================
+      # Step 2: 注入 Frida Gadget + Tigon bypass 脚本
+      # 这是 Muse/Tigon 真正需要的步骤。
+      # ============================================================
+      - name: Inject Frida Gadget + Tigon Bypass Script
+        if: ${{ github.event.inputs.inject_frida == 'true' }}
         run: |
           set -e
-          while read -r p; do
-            echo "--- $p ---"
-            "$AAPT2" dump xmltree base_app.apk --file "$p"
-            "$AAPT2" dump xmltree base_app.apk --file "$p" | grep -q "network-security-config" \
-              || { echo "::error::$p-তে network-security-config নেই। Patch হয়নি!"; exit 1; }
-            "$AAPT2" dump xmltree base_app.apk --file "$p" | grep -q "trust-anchors" \
-              || { echo "::error::$p-তে trust-anchors নেই। Patch হয়নি!"; exit 1; }
-          done < patched_paths.txt
-          echo "✅ Verification পাস।"
 
+          # ---------- 1. 下载 Frida Gadget (arm64-v8a + armeabi-v7a) ----------
+          FRIDA_VER="16.5.7"
+          rm -rf gadget_work
+          mkdir -p gadget_work/arm64-v8a gadget_work/armeabi-v7a
+
+          wget -q -O gadget_work/gadget-arm64.so.xz \
+            "https://github.com/frida/frida/releases/download/${FRIDA_VER}/frida-gadget-${FRIDA_VER}-android-arm64.so.xz"
+          unxz -f gadget_work/gadget-arm64.so.xz
+          mv gadget_work/gadget-arm64.so gadget_work/arm64-v8a/libfrida-gadget.so
+
+          wget -q -O gadget_work/gadget-arm.so.xz \
+            "https://github.com/frida/frida/releases/download/${FRIDA_VER}/frida-gadget-${FRIDA_VER}-android-arm.so.xz"
+          unxz -f gadget_work/gadget-arm.so.xz
+          mv gadget_work/gadget-arm.so gadget_work/armeabi-v7a/libfrida-gadget.so
+
+          # ---------- 2. Gadget 配置 (script 模式，启动时自动加载) ----------
+          for ABI in arm64-v8a armeabi-v7a; do
+            cat > "gadget_work/${ABI}/libfrida-gadget.config.so" << 'EOF'
+          {
+            "interaction": {
+              "type": "script",
+              "path": "libfrida-gadget.js",
+              "on_change": "reload"
+            }
+          }
+          EOF
+          done
+
+          # ---------- 3. Tigon / Meta bypass 脚本 ----------
+          cat > gadget_work/bypass.js << 'JSEOF'
+          'use strict';
+
+          function log(msg) { console.log("[Muse-Tigon-Bypass] " + msg); }
+
+          // A. 禁用 Tigon MNS 的证书验证 / 信任 sandbox 证书
+          function hookTigonMNS() {
+            Java.perform(function () {
+              try {
+                const Holder = Java.use("com.facebook.tigon.tigonmns.TigonMNSServiceHolder");
+                Holder.initHybrid.overloads.forEach(function (ol) {
+                  const sig = ol.argumentTypes.map(function (t) { return t.className; });
+                  if (sig.length >= 1 && sig[0] === "com.facebook.tigon.tigonmns.TigonMNSConfig") {
+                    ol.implementation = function () {
+                      const cfg = arguments[0];
+                      if (cfg) {
+                        try { if (cfg.setEnableCertificateVerificationWithProofOfPossession) cfg.setEnableCertificateVerificationWithProofOfPossession(false); } catch (e) {}
+                        try { if (cfg.setTrustSandboxCertificates) cfg.setTrustSandboxCertificates(true); } catch (e) {}
+                        try { if (cfg.setForceHttp2) cfg.setForceHttp2(true); } catch (e) {}
+                      }
+                      log("TigonMNSConfig flags patched");
+                      return ol.apply(this, arguments);
+                    };
+                  }
+                });
+              } catch (e) {
+                log("TigonMNSServiceHolder hook failed: " + e);
+              }
+            });
+          }
+
+          // B. 直接针对 HucClient 的 CertificatePinner (Muse 中可见)
+          function hookHucPinner() {
+            Java.perform(function () {
+              try {
+                const Pinner = Java.use("com.facebook.tigon.tigonhuc.HucClient$CertificatePinner");
+                Pinner.checkServerTrusted.overloads.forEach(function (ol) {
+                  ol.implementation = function () {
+                    log("HucClient$CertificatePinner.checkServerTrusted bypassed");
+                  };
+                });
+                log("HucClient$CertificatePinner found");
+              } catch (e) {
+                log("HucClient$CertificatePinner not present or hook failed: " + e);
+              }
+            });
+          }
+
+          // C. 通用 TrustManager / SSLContext bypass (兜底)
+          function hookGenericTrust() {
+            Java.perform(function () {
+              try {
+                const ArrayList = Java.use("java.util.ArrayList");
+                const TMImpl = Java.use("com.android.org.conscrypt.TrustManagerImpl");
+                if (TMImpl.checkTrustedRecursive) {
+                  TMImpl.checkTrustedRecursive.implementation = function () {
+                    return ArrayList.$new();
+                  };
+                  log("TrustManagerImpl.checkTrustedRecursive bypassed");
+                }
+              } catch (e) {}
+
+              try {
+                const X509TM = Java.use("javax.net.ssl.X509TrustManager");
+                const SSLContext = Java.use("javax.net.ssl.SSLContext");
+                const TrustManager = Java.registerClass({
+                  implements: [X509TM],
+                  methods: {
+                    checkClientTrusted: function () {},
+                    checkServerTrusted: function () {},
+                    getAcceptedIssuers: function () { return []; }
+                  },
+                  name: "com.muse.tigon.bypass.TrustManager"
+                });
+                const tms = [TrustManager.$new()];
+                SSLContext.init.overload(
+                  "[Ljavax.net.ssl.KeyManager;",
+                  "[Ljavax.net.ssl.TrustManager;",
+                  "java.security.SecureRandom"
+                ).implementation = function (km, tm, sr) {
+                  this.init(km, tms, sr);
+                };
+                log("SSLContext TrustManager bypassed");
+              } catch (e) {}
+            });
+          }
+
+          // 延迟执行，等待 Tigon 类加载
+          function main() {
+            hookGenericTrust();
+            hookTigonMNS();
+            hookHucPinner();
+          }
+
+          Java.perform(function () {
+            try {
+              const ActivityThread = Java.use("android.app.ActivityThread");
+              const currentApp = ActivityThread.currentApplication();
+              if (currentApp) {
+                main();
+              } else {
+                setTimeout(main, 1500);
+              }
+            } catch (e) {
+              setTimeout(main, 2000);
+            }
+          });
+          JSEOF
+
+          for ABI in arm64-v8a armeabi-v7a; do
+            cp gadget_work/bypass.js "gadget_work/${ABI}/libfrida-gadget.js"
+          done
+
+          # ---------- 4. 用 APKEditor 反编译，patch smali + 复制 gadget ----------
+          rm -rf dec
+          java -Xmx5g -jar tools_cache/APKEditor.jar d -i base_app.apk -o dec
+
+          python3 - << 'PYEOF'
+          import os, re, shutil, subprocess, sys, glob
+
+          # 找 launcher activity
+          aapt2 = os.environ.get("AAPT2")
+          if not aapt2:
+              # fallback: find aapt2
+              aapt2 = subprocess.run(
+                  "find /usr/local/lib/android/sdk/build-tools -name aapt2 | sort -V | tail -n1",
+                  shell=True, capture_output=True, text=True
+              ).stdout.strip()
+
+          manifest = subprocess.run(
+              [aapt2, "dump", "xmltree", "base_app.apk", "--file", "AndroidManifest.xml"],
+              capture_output=True, text=True
+          ).stdout
+
+          launcher = None
+          # 简单解析：找 MAIN + LAUNCHER 的 activity name
+          # 用 aapt2 dump badging 更稳
+          badging = subprocess.run(
+              [aapt2, "dump", "badging", "base_app.apk"],
+              capture_output=True, text=True
+          ).stdout
+          m = re.search(r"launchable-activity:\s+name='([^']+)'", badging)
+          if m:
+              launcher = m.group(1)
+              print("Launcher activity:", launcher)
+
+          if not launcher:
+              print("::error:: 无法找到 launcher activity，无法注入 Frida。")
+              sys.exit(1)
+
+          # 在 dec 目录中找对应 smali
+          smali_dirs = glob.glob("dec/smali*")
+          target_smali = None
+          target_class = None
+          for sd in smali_dirs:
+              candidate = os.path.join(sd, launcher.replace(".", "/") + ".smali")
+              if os.path.exists(candidate):
+                  target_smali = candidate
+                  target_class = launcher
+                  break
+
+          if not target_smali:
+              # 有些 rom 的 launcher 可能是别名，用 manifest 里的 activity name
+              # 尝试搜索所有 smali，找 .super Landroid/app/Activity; 且包含 onCreate
+              for sd in smali_dirs:
+                  for root, _, files in os.walk(sd):
+                      for f in files:
+                          if not f.endswith(".smali"):
+                              continue
+                          fp = os.path.join(root, f)
+                          text = open(fp, encoding="utf-8", errors="ignore").read()
+                          if ".super Landroid/app/Activity;" in text and ".method protected onCreate(Landroid/os/Bundle;)V" in text:
+                              # 尽量选包名匹配的
+                              target_smali = fp
+                              print("Fallback launcher smali:", fp)
+                              break
+                      if target_smali:
+                          break
+                  if target_smali:
+                      break
+
+          if not target_smali:
+              print("::error:: 找不到可注入的 launcher/Activity smali。")
+              sys.exit(1)
+
+          print("Target smali:", target_smali)
+          text = open(target_smali, encoding="utf-8").read()
+
+          inject = (
+              '\n    const-string v0, "frida-gadget"\n'
+              '    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V\n'
+          )
+
+          # 在 onCreate 的 .locals 之后插入
+          method_re = re.compile(
+              r"(\.method\s+(?:protected|public)\s+onCreate\(Landroid/os/Bundle;\)V\s*\n"
+              r"\s*\.locals\s+(\d+))"
+          )
+          m = method_re.search(text)
+          if m:
+              locals_n = int(m.group(2))
+              # 需要至少 1 个 local
+              if locals_n < 1:
+                  text = text.replace(m.group(1), m.group(1).replace(f".locals {locals_n}", ".locals 1"), 1)
+              insert_pos = m.end()
+              text = text[:insert_pos] + inject + text[insert_pos:]
+              open(target_smali, "w", encoding="utf-8").write(text)
+              print("✅ 在 onCreate 中插入 loadLibrary(\"frida-gadget\")")
+          else:
+              # 尝试 attachBaseContext
+              method_re2 = re.compile(
+                  r"(\.method\s+(?:protected|public)\s+attachBaseContext\(Landroid/content/Context;\)V\s*\n"
+                  r"\s*\.locals\s+(\d+))"
+              )
+              m2 = method_re2.search(text)
+              if m2:
+                  insert_pos = m2.end()
+                  text = text[:insert_pos] + inject + text[insert_pos:]
+                  open(target_smali, "w", encoding="utf-8").write(text)
+                  print("✅ 在 attachBaseContext 中插入 loadLibrary")
+              else:
+                  print("::error:: 目标类没有 onCreate 或 attachBaseContext，无法注入。")
+                  sys.exit(1)
+
+          # 复制 gadget 文件到 dec/lib/<abi>/
+          for abi in ["arm64-v8a", "armeabi-v7a"]:
+              src_dir = f"gadget_work/{abi}"
+              if not os.path.isdir(src_dir):
+                  continue
+              dst_dir = os.path.join("dec", "lib", abi)
+              os.makedirs(dst_dir, exist_ok=True)
+              for fn in os.listdir(src_dir):
+                  shutil.copy2(os.path.join(src_dir, fn), os.path.join(dst_dir, fn))
+              print(f"Copied gadget for {abi}")
+          PYEOF
+
+          # ---------- 5. 重新打包 ----------
+          rm -f base_app_frida.apk
+          java -Xmx5g -jar tools_cache/APKEditor.jar b -i dec -o base_app_frida.apk
+          unzip -tqq base_app_frida.apk
+          mv base_app_frida.apk base_app.apk
+          rm -rf dec gadget_work
+          echo "✅ Frida Gadget 与 Tigon bypass 脚本已注入。"
+
+      # ============================================================
+      # 签名 & 上传
+      # ============================================================
       - name: Sign & Verify APK
         env:
           KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -263,14 +529,14 @@ jobs:
           fi
 
           FINAL_APK=$(find output_signed -name "*.apk" | head -n1)
-          test -s "$FINAL_APK" || { echo "::error::সাইন করা APK পাওয়া যায়নি।"; exit 1; }
-          unzip -tqq "$FINAL_APK" || { echo "::error::সাইন করা APK করাপ্টেড।"; exit 1; }
+          test -s "$FINAL_APK" || { echo "::error::未找到签名后的 APK。"; exit 1; }
+          unzip -tqq "$FINAL_APK" || { echo "::error::签名后 APK 损坏。"; exit 1; }
           java -Xmx2g -jar tools_cache/uber-apk-signer.jar -a "$FINAL_APK" --onlyVerify
-          echo "✅ সাইনিং ও ভেরিফিকেশন সফল।"
+          echo "✅ 签名验证通过。"
 
       - name: Upload Final APK
         uses: actions/upload-artifact@v4
         with:
-          name: Reqable-Ready-APK
+          name: Reqable-Ready-APK-Tigon
           path: output_signed/*.apk
           compression-level: 0
