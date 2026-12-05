@@ -18,6 +18,16 @@ on:
         required: true
         type: boolean
         default: true
+      reqable_proxy_host:
+        description: 'Optional Reqable proxy host/IP (e.g. 192.168.1.10). Empty = off. Forces app traffic via this proxy (needs inject_frida)'
+        required: false
+        type: string
+        default: ''
+      reqable_proxy_port:
+        description: 'Optional Reqable proxy port (e.g. 9000). Required if reqable_proxy_host is set'
+        required: false
+        type: string
+        default: ''
       target_abi:
         description: 'Native libraries to keep. auto = keep all ABIs in the APK (safest). arm64-v8a = smallest for modern phones, drops other ABIs'
         required: true
@@ -248,6 +258,12 @@ jobs:
                       <certificates src="user" />
                   </trust-anchors>
               </base-config>
+              <debug-overrides>
+                  <trust-anchors>
+                      <certificates src="system" />
+                      <certificates src="user" />
+                  </trust-anchors>
+              </debug-overrides>
           </network-security-config>
           EOF
 
@@ -396,14 +412,24 @@ jobs:
           if os.environ.get("NEED_NSC") == "1":
               manifest_path = "dec_res/AndroidManifest.xml"
               text = open(manifest_path, encoding="utf-8").read()
-              if "networkSecurityConfig" not in text:
-                  new_text, n = re.subn(r"(<application\b)",
-                                        r'\1 android:networkSecurityConfig="@xml/network_security_config"',
-                                        text, count=1)
-                  if n != 1:
-                      print("Could not find <application> in decoded manifest.")
-                      sys.exit(1)
-                  open(manifest_path, "w", encoding="utf-8").write(new_text)
+              app_m = re.search(r"<application\b[^>]*>", text)
+              if not app_m:
+                  print("Could not find <application> in decoded manifest.")
+                  sys.exit(1)
+              app_tag = app_m.group(0)
+              new_tag = app_tag
+              if "networkSecurityConfig" not in new_tag:
+                  new_tag = new_tag.replace("<application",
+                      '<application android:networkSecurityConfig="@xml/network_security_config"', 1)
+              if "usesCleartextTraffic" in new_tag:
+                  new_tag = re.sub(r'android:usesCleartextTraffic="[^"]*"',
+                                   'android:usesCleartextTraffic="true"', new_tag, count=1)
+              else:
+                  new_tag = new_tag.replace("<application",
+                      '<application android:usesCleartextTraffic="true"', 1)
+              text = text[:app_m.start()] + new_tag + text[app_m.end():]
+              open(manifest_path, "w", encoding="utf-8").write(text)
+              print("Manifest: networkSecurityConfig + usesCleartextTraffic=true ensured.")
               os.makedirs("dec_res/res/xml", exist_ok=True)
               with open("dec_res/res/xml/network_security_config.xml", "w", encoding="utf-8") as fh:
                   fh.write('<?xml version="1.0" encoding="utf-8"?>\n'
@@ -414,6 +440,12 @@ jobs:
                            '            <certificates src="user" />\n'
                            '        </trust-anchors>\n'
                            '    </base-config>\n'
+                           '    <debug-overrides>\n'
+                           '        <trust-anchors>\n'
+                           '            <certificates src="system" />\n'
+                           '            <certificates src="user" />\n'
+                           '        </trust-anchors>\n'
+                           '    </debug-overrides>\n'
                            '</network-security-config>\n')
               print("networkSecurityConfig added to manifest + res/xml/network_security_config.xml written.")
           PYEOF
@@ -453,12 +485,118 @@ jobs:
           unzip -tqq base_app.apk
 
 
+      # If usesCleartextTraffic is explicitly false in the binary manifest,
+      # flip it to true (same AXML technique as extractNativeLibs below).
+      # Absent attribute is left alone: the network security config's
+      # cleartextTrafficPermitted governs in that case.
+      - name: Force usesCleartextTraffic=true (AXML, if present)
+        if: ${{ github.event.inputs.bypass_ssl == 'true' }}
+        run: |
+          set -e
+          python3 - << 'PYEOF'
+          import struct, sys, zipfile, shutil
+
+          with zipfile.ZipFile("base_app.apk") as z:
+              axml = bytearray(z.read("AndroidManifest.xml"))
+
+          def u16(b, o): return struct.unpack_from("<H", b, o)[0]
+          def u32(b, o): return struct.unpack_from("<I", b, o)[0]
+
+          if u16(axml, 0) != 0x0003:
+              print("::warning::AndroidManifest.xml is not binary XML; skipping cleartext patch.")
+              sys.exit(0)
+          off = u16(axml, 2)
+          strings = []
+          while off < len(axml):
+              ctype, hsize, size = u16(axml, off), u16(axml, off+2), u32(axml, off+4)
+              if size <= 0:
+                  break
+              if ctype == 0x0001:
+                  count, flags = u32(axml, off+8), u32(axml, off+16)
+                  starts = u32(axml, off+20)
+                  utf8 = bool(flags & (1 << 8))
+                  for i in range(count):
+                      so = off + starts + u32(axml, off + hsize + 4*i)
+                      if utf8:
+                          n = axml[so]; so += 1
+                          if n & 0x80: so += 1
+                          ln = axml[so]; so += 1
+                          if ln & 0x80:
+                              ln = ((ln & 0x7f) << 8) | axml[so]; so += 1
+                          strings.append(axml[so:so+ln].decode("utf-8", "replace"))
+                      else:
+                          ln = u16(axml, so); so += 2
+                          if ln & 0x8000:
+                              ln = ((ln & 0x7fff) << 16) | u16(axml, so); so += 2
+                          strings.append(axml[so:so+2*ln].decode("utf-16-le", "replace"))
+                  break
+              off += size
+          if "usesCleartextTraffic" not in strings:
+              print("usesCleartextTraffic not present; network security config governs cleartext, skipping.")
+              sys.exit(0)
+          target = strings.index("usesCleartextTraffic")
+          patched = 0
+          off = u16(axml, 2)
+          while off < len(axml):
+              ctype, hsize, size = u16(axml, off), u16(axml, off+2), u32(axml, off+4)
+              if size <= 0: break
+              if ctype == 0x0102:
+                  attr_start = u16(axml, off+24)
+                  attr_count = u16(axml, off+28)
+                  for i in range(attr_count):
+                      a = off + 16 + attr_start + 20*i
+                      if u32(axml, a+4) == target:
+                          struct.pack_into("<B", axml, a+15, 0x12)
+                          struct.pack_into("<I", axml, a+16, 0xFFFFFFFF)
+                          patched += 1
+              off += size
+          print("usesCleartextTraffic attributes patched:", patched)
+          if patched == 0:
+              sys.exit(0)
+          with zipfile.ZipFile("base_app.apk") as zin, \
+               zipfile.ZipFile("base_app_cleartext.apk", "w") as zout:
+              for item in zin.infolist():
+                  data = bytes(axml) if item.filename == "AndroidManifest.xml" else zin.read(item.filename)
+                  info = zipfile.ZipInfo(item.filename, date_time=item.date_time)
+                  info.compress_type = item.compress_type
+                  info.external_attr = item.external_attr
+                  zout.writestr(info, data)
+          shutil.move("base_app_cleartext.apk", "base_app.apk")
+          print("usesCleartextTraffic=true")
+          PYEOF
+          unzip -tqq base_app.apk
+
       # Step 2: inject Frida Gadget and the Tigon bypass script
       # This is the step the Muse/Tigon app actually needs.
       - name: Inject Frida Gadget + Tigon Bypass Script
         if: ${{ github.event.inputs.inject_frida == 'true' }}
+        env:
+          REQABLE_PROXY_HOST: ${{ github.event.inputs.reqable_proxy_host }}
+          REQABLE_PROXY_PORT: ${{ github.event.inputs.reqable_proxy_port }}
         run: |
           set -e
+          # Validate optional Reqable proxy inputs (empty host = off).
+          REQABLE_PROXY_HOST="$(printf '%s' "${REQABLE_PROXY_HOST:-}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          REQABLE_PROXY_PORT="$(printf '%s' "${REQABLE_PROXY_PORT:-}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          export REQABLE_PROXY_HOST REQABLE_PROXY_PORT
+          if [ -n "$REQABLE_PROXY_HOST" ]; then
+            if ! [[ "$REQABLE_PROXY_HOST" =~ ^[A-Za-z0-9._-]+$ ]]; then
+              echo "::error::reqable_proxy_host must be a hostname or IP only (no scheme, port, or path): '$REQABLE_PROXY_HOST'"
+              exit 1
+            fi
+            if ! [[ "$REQABLE_PROXY_PORT" =~ ^[0-9]+$ ]] || [ "$REQABLE_PROXY_PORT" -lt 1 ] || [ "$REQABLE_PROXY_PORT" -gt 65535 ]; then
+              echo "::error::reqable_proxy_port must be a number 1-65535 when reqable_proxy_host is set."
+              exit 1
+            fi
+            echo "Reqable proxy forcing: $REQABLE_PROXY_HOST:$REQABLE_PROXY_PORT"
+            echo "PROXY_STATUS=forced via $REQABLE_PROXY_HOST:$REQABLE_PROXY_PORT" >> "$GITHUB_ENV"
+          elif [ -n "$REQABLE_PROXY_PORT" ]; then
+            echo "::error::reqable_proxy_port was set without reqable_proxy_host."
+            exit 1
+          else
+            echo "Reqable proxy forcing: off (using system proxy / VPN as-is)"
+            echo "PROXY_STATUS=off" >> "$GITHUB_ENV"
+          fi
           if [ -z "${AAPT2:-}" ]; then
             AAPT2=$(find /usr/local/lib/android/sdk/build-tools -type f -name "aapt2" 2>/dev/null | sort -V | tail -n1)
             export AAPT2
@@ -499,12 +637,12 @@ jobs:
             wget -q -O "gadget_work/gadget-${ABI}.so.xz" \
               "https://github.com/frida/frida/releases/download/${FRIDA_VER}/frida-gadget-${FRIDA_VER}-android-${FRIDA_ARCH}.so.xz"
             unxz -f "gadget_work/gadget-${ABI}.so.xz"
-            mv "gadget_work/gadget-${ABI}.so" "gadget_work/${ABI}/libfrida-gadget.so"
-            cat > "gadget_work/${ABI}/libfrida-gadget.config.so" << 'EOF'
+            mv "gadget_work/gadget-${ABI}.so" "gadget_work/${ABI}/libreqable_helper.so"
+            cat > "gadget_work/${ABI}/libreqable_helper.config.so" << 'EOF'
           {
             "interaction": {
               "type": "script",
-              "path": "libfrida-gadget.script.so",
+              "path": "libreqable_helper.script.so",
               "on_change": "reload"
             }
           }
@@ -518,8 +656,8 @@ jobs:
           fi
           if [ -n "$STRIP_BIN" ]; then
             for ABI in "${GADGET_ABIS[@]}"; do
-              "$STRIP_BIN" --strip-debug "gadget_work/${ABI}/libfrida-gadget.so" || echo "::warning::Could not strip gadget for $ABI; keeping it as-is."
-              test -s "gadget_work/${ABI}/libfrida-gadget.so"
+              "$STRIP_BIN" --strip-debug "gadget_work/${ABI}/libreqable_helper.so" || echo "::warning::Could not strip gadget for $ABI; keeping it as-is."
+              test -s "gadget_work/${ABI}/libreqable_helper.so"
             done
             echo "Frida Gadget debug symbols stripped with $STRIP_BIN"
           else
@@ -530,18 +668,87 @@ jobs:
           cat > gadget_work/bypass.js << 'JSEOF'
           'use strict';
 
+          // Reqable bypass script. Loaded by Frida Gadget (renamed libreqable_helper)
+          // from Application.attachBaseContext, before app network stacks initialise.
+          // Every hook is optional: a missing class/symbol is logged and skipped.
+          // Hooks install at most once; retries only redo the parts that failed.
+
+          var PROXY_HOST = "__REQABLE_PROXY_HOST__";
+          var PROXY_PORT = parseInt("__REQABLE_PROXY_PORT__", 10) || 0;
+
           function log(msg) { console.log("[Reqable-Bypass] " + msg); }
 
-          // Hooks are installed at most once; retries only redo failed parts.
           var hookState = {
             genericTrust: false,
             genericExtra: false,
+            transport: false,
+            proxy: false,
             hucPinner: false,
             tigonHolder: false,
             tigonSetters: false
           };
           var trustManagerClass = null;
+          var hostnameVerifierClass = null;
+          var nativeHookedAddrs = {};
 
+          // Run fn(); log installed/skipped under a stable name.
+          function tryHook(name, fn) {
+            try {
+              fn();
+              log("hook installed: " + name);
+              return true;
+            } catch (e) {
+              log("hook skipped (not present): " + name);
+              return false;
+            }
+          }
+
+          function getTrustManager() {
+            if (trustManagerClass) return trustManagerClass;
+            var X509TM = Java.use("javax.net.ssl.X509TrustManager");
+            try {
+              trustManagerClass = Java.use("com.reqable.bypass.TrustManager");
+            } catch (e) {
+              trustManagerClass = Java.registerClass({
+                implements: [X509TM],
+                methods: {
+                  checkClientTrusted: function () {},
+                  checkServerTrusted: function () {},
+                  getAcceptedIssuers: function () {
+                    return Java.array("java.security.cert.X509Certificate", []);
+                  }
+                },
+                name: "com.reqable.bypass.TrustManager"
+              });
+            }
+            return trustManagerClass;
+          }
+
+          function getHostnameVerifier() {
+            if (hostnameVerifierClass) return hostnameVerifierClass;
+            var HV = Java.use("javax.net.ssl.HostnameVerifier");
+            try {
+              hostnameVerifierClass = Java.use("com.reqable.bypass.HostnameVerifier");
+            } catch (e) {
+              hostnameVerifierClass = Java.registerClass({
+                implements: [HV],
+                methods: {
+                  verify: function () { return true; }
+                },
+                name: "com.reqable.bypass.HostnameVerifier"
+              });
+            }
+            return hostnameVerifierClass;
+          }
+
+          function makeProxy() {
+            var Proxy = Java.use("java.net.Proxy");
+            var InetSocketAddress = Java.use("java.net.InetSocketAddress");
+            return Proxy.$new(Proxy.Type.HTTP.value,
+              InetSocketAddress.$new(PROXY_HOST, PROXY_PORT));
+          }
+
+          // ---------- Tigon / Meta ----------
           function patchConfig(cfg) {
             if (!cfg) return;
             try { cfg.setForceHttp2(true); } catch (e) {}
@@ -552,14 +759,11 @@ jobs:
             log("TigonHttpClientConfig patched (trustSandbox + forceHttp2, noise/ohai off)");
           }
 
-          // A. Real Tigon entry point in this app (verified from the APK dex):
-          //    com.crossapp.tigonhttp.TigonHttpClient$TigonHttpClientServiceHolder
-          //    .initHybrid(TigonHttpClientConfig, ...)
           function hookTigon() {
             Java.perform(function () {
               if (!hookState.tigonHolder) {
                 try {
-                  const Holder = Java.use("com.crossapp.tigonhttp.TigonHttpClient$TigonHttpClientServiceHolder");
+                  var Holder = Java.use("com.crossapp.tigonhttp.TigonHttpClient$TigonHttpClientServiceHolder");
                   Holder.initHybrid.overloads.forEach(function (ol) {
                     ol.implementation = function () {
                       patchConfig(arguments[0]);
@@ -567,103 +771,93 @@ jobs:
                     };
                   });
                   hookState.tigonHolder = true;
-                  log("TigonHttpClientServiceHolder.initHybrid hooked");
+                  log("hook installed: TigonHttpClientServiceHolder.initHybrid");
                 } catch (e) {
-                  log("Tigon holder hook failed: " + e);
+                  log("hook skipped (not present): TigonHttpClientServiceHolder.initHybrid");
                 }
               }
-              // Force the flags even if something sets them back later.
-              // Call the original overload directly: calling this.<method>
-              // from inside its own implementation recurses infinitely.
+              // Force the flags even if something sets them back later. Call the
+              // original overload directly: this.<method> inside its own
+              // implementation would recurse infinitely.
               if (!hookState.tigonSetters) {
                 try {
-                  const Dev = Java.use("com.crossapp.tigonhttp.TigonHttpClientConfig$Dev");
-                  const setTrust = Dev.setTrustSandboxCertificates.overload("boolean");
-                  setTrust.implementation = function () {
-                    return setTrust.call(this, true);
-                  };
-                  const Tls = Java.use("com.crossapp.tigonhttp.TigonHttpClientConfig$Tls");
-                  const setVerify = Tls.setEnableCertificateVerificationWithProofOfPossession.overload("boolean");
-                  setVerify.implementation = function () {
-                    return setVerify.call(this, false);
-                  };
-                  const Cfg = Java.use("com.crossapp.tigonhttp.TigonHttpClientConfig");
-                  const setHttp2 = Cfg.setForceHttp2.overload("boolean");
-                  setHttp2.implementation = function () {
-                    return setHttp2.call(this, true);
-                  };
-                  const setNoise = Cfg.setEnableNoiseGate.overload("boolean");
-                  setNoise.implementation = function () {
-                    return setNoise.call(this, false);
-                  };
+                  var Dev = Java.use("com.crossapp.tigonhttp.TigonHttpClientConfig$Dev");
+                  var setTrust = Dev.setTrustSandboxCertificates.overload("boolean");
+                  setTrust.implementation = function () { return setTrust.call(this, true); };
+                  var Tls = Java.use("com.crossapp.tigonhttp.TigonHttpClientConfig$Tls");
+                  var setVerify = Tls.setEnableCertificateVerificationWithProofOfPossession.overload("boolean");
+                  setVerify.implementation = function () { return setVerify.call(this, false); };
+                  var Cfg = Java.use("com.crossapp.tigonhttp.TigonHttpClientConfig");
+                  var setHttp2 = Cfg.setForceHttp2.overload("boolean");
+                  setHttp2.implementation = function () { return setHttp2.call(this, true); };
+                  var setNoise = Cfg.setEnableNoiseGate.overload("boolean");
+                  setNoise.implementation = function () { return setNoise.call(this, false); };
                   hookState.tigonSetters = true;
+                  log("hook installed: Tigon config setters");
                 } catch (e) {
-                  log("Tigon setter hooks failed: " + e);
+                  log("hook skipped (not present): Tigon config setters");
                 }
               }
             });
             return hookState.tigonHolder;
           }
 
-          // B. HucClient pinning: the real method is
-          //    checkCertificates(String, Certificate[]), not checkServerTrusted.
           function hookHucPinner() {
             if (hookState.hucPinner) return;
             Java.perform(function () {
               try {
-                const Pinner = Java.use("com.facebook.tigon.tigonhuc.HucClient$CertificatePinner");
+                var Pinner = Java.use("com.facebook.tigon.tigonhuc.HucClient$CertificatePinner");
                 Pinner.checkCertificates.overloads.forEach(function (ol) {
                   ol.implementation = function () {
                     log("HucClient CertificatePinner.checkCertificates bypassed");
                   };
                 });
                 hookState.hucPinner = true;
-                log("HucClient CertificatePinner hooked");
+                log("hook installed: HucClient CertificatePinner");
               } catch (e) {
-                log("HucClient CertificatePinner hook failed: " + e);
+                log("hook skipped (not present): HucClient CertificatePinner");
               }
             });
           }
 
-          // C. Generic TrustManager / SSLContext bypass (fallback for Java TLS)
+          // ---------- Generic Java TLS ----------
           function hookGenericTrust() {
             if (hookState.genericTrust) return;
             hookState.genericTrust = true;
             Java.perform(function () {
-              try {
-                const ArrayList = Java.use("java.util.ArrayList");
-                const TMImpl = Java.use("com.android.org.conscrypt.TrustManagerImpl");
+              tryHook("Conscrypt TrustManagerImpl", function () {
+                var ArrayList = Java.use("java.util.ArrayList");
+                var TMImpl = Java.use("com.android.org.conscrypt.TrustManagerImpl");
                 if (TMImpl.checkTrustedRecursive) {
                   TMImpl.checkTrustedRecursive.overloads.forEach(function (ol) {
-                    ol.implementation = function () {
-                      return ArrayList.$new();
-                    };
+                    ol.implementation = function () { return ArrayList.$new(); };
                   });
                 }
-              } catch (e) {}
-              try {
-                const X509TM = Java.use("javax.net.ssl.X509TrustManager");
-                const SSLContext = Java.use("javax.net.ssl.SSLContext");
-                if (!trustManagerClass) {
-                  try {
-                    // Reuse the class if a script reload already registered it.
-                    trustManagerClass = Java.use("com.reqable.bypass.TrustManager");
-                  } catch (e) {
-                    trustManagerClass = Java.registerClass({
-                      implements: [X509TM],
-                      methods: {
-                        checkClientTrusted: function () {},
-                        checkServerTrusted: function () {},
-                        getAcceptedIssuers: function () {
-                          return Java.array("java.security.cert.X509Certificate", []);
-                        }
-                      },
-                      name: "com.reqable.bypass.TrustManager"
+                // verifyChain / checkServerTrusted return the validated chain:
+                // hand back the chain we were given (first argument).
+                ["verifyChain", "checkServerTrusted"].forEach(function (name) {
+                  if (TMImpl[name]) {
+                    TMImpl[name].overloads.forEach(function (ol) {
+                      ol.implementation = function () { return arguments[0]; };
                     });
                   }
+                });
+                if (TMImpl.checkClientTrusted) {
+                  TMImpl.checkClientTrusted.overloads.forEach(function (ol) {
+                    ol.implementation = function () {};
+                  });
                 }
-                const tms = [trustManagerClass.$new()];
-                const initOverload = SSLContext.init.overload(
+              });
+              tryHook("X509TrustManagerExtensions", function () {
+                var Ext = Java.use("android.net.http.X509TrustManagerExtensions");
+                Ext.checkServerTrusted.overloads.forEach(function (ol) {
+                  ol.implementation = function () { return arguments[0]; };
+                });
+              });
+              tryHook("SSLContext TrustManager", function () {
+                var SSLContext = Java.use("javax.net.ssl.SSLContext");
+                var tms = [getTrustManager().$new()];
+                var initOverload = SSLContext.init.overload(
                   "[Ljavax.net.ssl.KeyManager;",
                   "[Ljavax.net.ssl.TrustManager;",
                   "java.security.SecureRandom"
@@ -671,37 +865,72 @@ jobs:
                 initOverload.implementation = function (km, tm, sr) {
                   return initOverload.call(this, km, tms, sr);
                 };
-                log("SSLContext TrustManager bypassed");
-              } catch (e) {}
+              });
+              tryHook("HttpsURLConnection hostname verifier", function () {
+                var HttpsURLConnection = Java.use("javax.net.ssl.HttpsURLConnection");
+                var permissive = getHostnameVerifier().$new();
+                HttpsURLConnection.setDefaultHostnameVerifier.implementation = function () {};
+                var setHv = HttpsURLConnection.setHostnameVerifier.overload(
+                  "javax.net.ssl.HostnameVerifier");
+                setHv.implementation = function () {
+                  return setHv.call(this, permissive);
+                };
+              });
             });
           }
 
-
-          // D. Well-known generic pinning: OkHttp, hostname verifier, WebView.
-          // Each class is optional; missing classes are fine.
+          // ---------- Well-known pinning libraries ----------
           function hookGenericExtra() {
             if (hookState.genericExtra) return;
             hookState.genericExtra = true;
             Java.perform(function () {
-              try {
-                const Pinner = Java.use("okhttp3.CertificatePinner");
+              tryHook("OkHttp CertificatePinner", function () {
+                var Pinner = Java.use("okhttp3.CertificatePinner");
                 Pinner.check.overloads.forEach(function (ol) {
                   ol.implementation = function () {
                     log("OkHttp CertificatePinner.check bypassed");
                   };
                 });
-                log("OkHttp CertificatePinner hooked");
-              } catch (e) {}
-              try {
-                const Verifier = Java.use("okhttp3.internal.tls.OkHostnameVerifier");
+              });
+              tryHook("OkHttp OkHostnameVerifier", function () {
+                var Verifier = Java.use("okhttp3.internal.tls.OkHostnameVerifier");
                 Verifier.verify.overloads.forEach(function (ol) {
                   ol.implementation = function () { return true; };
                 });
-                log("OkHostnameVerifier hooked");
-              } catch (e) {}
-              try {
-                const WVC = Java.use("android.webkit.WebViewClient");
-                const onSslError = WVC.onReceivedSslError.overload(
+              });
+              tryHook("OkHttpClient.Builder TLS settings", function () {
+                var Builder = Java.use("okhttp3.OkHttpClient$Builder");
+                var permissive = getHostnameVerifier().$new();
+                if (Builder.hostnameVerifier) {
+                  Builder.hostnameVerifier.overloads.forEach(function (ol) {
+                    ol.implementation = function () {
+                      return ol.call(this, permissive);
+                    };
+                  });
+                }
+                if (Builder.certificatePinner) {
+                  var Pinner = Java.use("okhttp3.CertificatePinner");
+                  Builder.certificatePinner.overloads.forEach(function (ol) {
+                    ol.implementation = function () {
+                      return ol.call(this, Pinner.DEFAULT.value);
+                    };
+                  });
+                }
+                if (Builder.sslSocketFactory) {
+                  var tm = getTrustManager().$new();
+                  Builder.sslSocketFactory.overloads.forEach(function (ol) {
+                    ol.implementation = function () {
+                      if (arguments.length >= 2) {
+                        return ol.call(this, arguments[0], tm);
+                      }
+                      return ol.apply(this, arguments);
+                    };
+                  });
+                }
+              });
+              tryHook("WebViewClient SSL error", function () {
+                var WVC = Java.use("android.webkit.WebViewClient");
+                var onSslError = WVC.onReceivedSslError.overload(
                   "android.webkit.WebView",
                   "android.webkit.SslErrorHandler",
                   "android.net.http.SslError"
@@ -710,18 +939,236 @@ jobs:
                   log("WebViewClient onReceivedSslError: proceeding");
                   handler.proceed();
                 };
-                log("WebViewClient SSL error hook installed");
+              });
+              tryHook("Apache HttpClient hostname verifier", function () {
+                var AbstractVerifier = Java.use("org.apache.http.conn.ssl.AbstractVerifier");
+                AbstractVerifier.verify.overloads.forEach(function (ol) {
+                  ol.implementation = function () {};
+                });
+              });
+              tryHook("Apache HttpClient (cz.msebera) hostname verifier", function () {
+                var AbstractVerifier = Java.use("cz.msebera.android.httpclient.conn.ssl.AbstractVerifier");
+                AbstractVerifier.verify.overloads.forEach(function (ol) {
+                  ol.implementation = function () {};
+                });
+              });
+              tryHook("Netty SslContextBuilder trustManager", function () {
+                var Builder = Java.use("io.netty.handler.ssl.SslContextBuilder");
+                Builder.trustManager.overloads.forEach(function (ol) {
+                  ol.implementation = function () { return this; };
+                });
+              });
+              tryHook("gRPC OkHttpChannelBuilder TLS settings", function () {
+                var Builder = Java.use("io.grpc.okhttp.OkHttpChannelBuilder");
+                ["sslSocketFactory", "hostnameVerifier"].forEach(function (name) {
+                  if (Builder[name]) {
+                    Builder[name].overloads.forEach(function (ol) {
+                      ol.implementation = function () { return this; };
+                    });
+                  }
+                });
+              });
+              tryHook("gRPC NettyChannelBuilder sslContext", function () {
+                var Builder = Java.use("io.grpc.netty.NettyChannelBuilder");
+                Builder.sslContext.overloads.forEach(function (ol) {
+                  ol.implementation = function () { return this; };
+                });
+              });
+              tryHook("TrustKit", function () {
+                var TrustKit = Java.use("com.datatheorem.android.trustkit.TrustKit");
+                if (TrustKit.initializeWithNetworkSecurityConfiguration) {
+                  TrustKit.initializeWithNetworkSecurityConfiguration.overloads.forEach(function (ol) {
+                    ol.implementation = function () {};
+                  });
+                }
+                try {
+                  var TkVerifier = Java.use("com.datatheorem.android.trustkit.pinning.OkHostnameVerifier");
+                  TkVerifier.verify.overloads.forEach(function (ol) {
+                    ol.implementation = function () { return true; };
+                  });
+                } catch (e) {}
+              });
+            });
+          }
+
+          // ---------- Force interceptable transport (no QUIC / DoH) ----------
+          function hookTransport() {
+            if (hookState.transport) return;
+            hookState.transport = true;
+            Java.perform(function () {
+              ["org.chromium.net.CronetEngine$Builder",
+               "org.chromium.net.ExperimentalCronetEngine$Builder"].forEach(function (cls) {
+                tryHook("Cronet QUIC/pins (" + cls + ")", function () {
+                  var Builder = Java.use(cls);
+                  if (Builder.enableQuic) {
+                    var enableQuic = Builder.enableQuic.overload("boolean");
+                    enableQuic.implementation = function () {
+                      return enableQuic.call(this, false);
+                    };
+                  }
+                  if (Builder.addPublicKeyPins) {
+                    Builder.addPublicKeyPins.overloads.forEach(function (ol) {
+                      ol.implementation = function () { return this; };
+                    });
+                  }
+                });
+              });
+              tryHook("OkHttp protocols (drop QUIC)", function () {
+                var Builder = Java.use("okhttp3.OkHttpClient$Builder");
+                var ArrayList = Java.use("java.util.ArrayList");
+                var protocols = Builder.protocols.overload("java.util.List");
+                protocols.implementation = function (list) {
+                  try {
+                    var filtered = ArrayList.$new();
+                    var it = list.iterator();
+                    while (it.hasNext()) {
+                      var p = it.next();
+                      if (p.toString() !== "QUIC") filtered.add(p);
+                    }
+                    if (!filtered.isEmpty()) return protocols.call(this, filtered);
+                  } catch (e) {}
+                  return protocols.call(this, list);
+                };
+              });
+              tryHook("OkHttp DNS-over-HTTPS (use system DNS)", function () {
+                var DohBuilder = Java.use("okhttp3.dns.DnsOverHttps$Builder");
+                var Dns = Java.use("okhttp3.Dns");
+                DohBuilder.build.implementation = function () {
+                  log("DnsOverHttps build replaced with system DNS");
+                  return Dns.SYSTEM.value;
+                };
+              });
+            });
+          }
+
+          // ---------- Optional Reqable proxy forcing ----------
+          function hookProxy() {
+            if (hookState.proxy) return;
+            hookState.proxy = true;
+            if (!PROXY_HOST || !PROXY_PORT) {
+              log("proxy forcing off (no reqable_proxy_host given)");
+              return;
+            }
+            Java.perform(function () {
+              tryHook("proxy system properties + ProxySelector", function () {
+                var System = Java.use("java.lang.System");
+                System.setProperty("http.proxyHost", PROXY_HOST);
+                System.setProperty("http.proxyPort", String(PROXY_PORT));
+                System.setProperty("https.proxyHost", PROXY_HOST);
+                System.setProperty("https.proxyPort", String(PROXY_PORT));
+                var ProxySelector = Java.use("java.net.ProxySelector");
+                var ArrayList = Java.use("java.util.ArrayList");
+                var selectorClass;
+                try {
+                  selectorClass = Java.use("com.reqable.bypass.ProxySelector");
+                } catch (e) {
+                  selectorClass = Java.registerClass({
+                    superClass: ProxySelector,
+                    methods: {
+                      select: function () {
+                        var list = ArrayList.$new();
+                        list.add(makeProxy());
+                        return list;
+                      },
+                      connectFailed: function () {}
+                    },
+                    name: "com.reqable.bypass.ProxySelector"
+                  });
+                }
+                ProxySelector.setDefault(selectorClass.$new());
+              });
+              tryHook("OkHttpClient.Builder proxy", function () {
+                var Builder = Java.use("okhttp3.OkHttpClient$Builder");
+                if (Builder.proxy) {
+                  Builder.proxy.overloads.forEach(function (ol) {
+                    ol.implementation = function () {
+                      return ol.call(this, makeProxy());
+                    };
+                  });
+                }
+                if (Builder.proxySelector) {
+                  // Skip app-supplied selector so the forced default selector wins.
+                  Builder.proxySelector.overloads.forEach(function (ol) {
+                    ol.implementation = function () { return this; };
+                  });
+                }
+              });
+              log("proxy forcing on: " + PROXY_HOST + ":" + PROXY_PORT);
+            });
+          }
+
+          // ---------- Native BoringSSL/OpenSSL (exported symbols only) ----------
+          function hookNativeOnce() {
+            var targets = [
+              { name: "SSL_CTX_set_verify", mode: "verifySetter" },
+              { name: "SSL_set_verify", mode: "verifySetter" },
+              { name: "SSL_get_verify_result", mode: "returnZero" },
+              { name: "X509_STORE_CTX_get_error", mode: "returnZero" },
+              { name: "SSL_verify_peer_cert", mode: "returnZero" },
+              { name: "X509_verify_cert", mode: "returnOne" }
+            ];
+            var modules = [];
+            try { modules = Process.enumerateModules(); } catch (e) {}
+            targets.forEach(function (t) {
+              var addrs = [];
+              try {
+                var globalAddr = Module.findExportByName(null, t.name);
+                if (globalAddr) addrs.push(globalAddr);
               } catch (e) {}
+              modules.forEach(function (m) {
+                var n = m.name.toLowerCase();
+                if (n.indexOf("ssl") === -1 && n.indexOf("crypto") === -1 &&
+                    n.indexOf("cronet") === -1 && n.indexOf("flutter") === -1 &&
+                    n.indexOf("conscrypt") === -1 && n.indexOf("javacrypto") === -1 &&
+                    n.indexOf("tigon") === -1) return;
+                try {
+                  var addr = Module.findExportByName(m.name, t.name);
+                  if (addr) addrs.push(addr);
+                } catch (e) {}
+              });
+              addrs.forEach(function (addr) {
+                var key = t.name + "@" + addr.toString();
+                if (nativeHookedAddrs[key]) return;
+                nativeHookedAddrs[key] = true;
+                try {
+                  Interceptor.attach(addr, {
+                    onEnter: function (args) {
+                      if (t.mode === "verifySetter") {
+                        // SSL_VERIFY_NONE, no callback.
+                        args[1] = ptr(0);
+                        args[2] = ptr(0);
+                      }
+                    },
+                    onLeave: function (retval) {
+                      if (t.mode === "returnZero") retval.replace(0);
+                      else if (t.mode === "returnOne") retval.replace(1);
+                    }
+                  });
+                  log("hook installed: native " + t.name + " @ " + addr);
+                } catch (e) {
+                  log("hook skipped (attach failed): native " + t.name);
+                }
+              });
+            });
+          }
+
+          function hookNative() {
+            hookNativeOnce();
+            // TLS libraries may load after attachBaseContext; retry a few times.
+            [1000, 3000, 8000].forEach(function (delay) {
+              setTimeout(hookNativeOnce, delay);
             });
           }
 
           // Install immediately: the gadget is loaded from
-          // Application.attachBaseContext, before Tigon initialises.
-          // Retry briefly only if the Tigon class is not visible yet.
+          // Application.attachBaseContext, before network stacks initialise.
+          // Retry briefly only if Tigon/Huc classes are not visible yet.
           var attempts = 0;
           function main() {
+            hookProxy();
             hookGenericTrust();
             hookGenericExtra();
+            hookTransport();
             hookHucPinner();
             hookTigon();
             if ((!hookState.tigonHolder || !hookState.hucPinner) && attempts++ < 20) {
@@ -729,11 +1176,22 @@ jobs:
             }
           }
           main();
-
+          hookNative();
           JSEOF
 
+          # Bake validated proxy inputs into the script (charset already
+          # restricted above, so plain substitution is safe).
+          python3 - << 'PYEOF'
+          import os
+          src = open("gadget_work/bypass.js", encoding="utf-8").read()
+          src = src.replace("__REQABLE_PROXY_HOST__", os.environ.get("REQABLE_PROXY_HOST", ""))
+          src = src.replace("__REQABLE_PROXY_PORT__", os.environ.get("REQABLE_PROXY_PORT", ""))
+          open("gadget_work/bypass.js", "w", encoding="utf-8").write(src)
+          print("Proxy values baked into bypass script.")
+          PYEOF
+
           for ABI in "${GADGET_ABIS[@]}"; do
-            cp gadget_work/bypass.js "gadget_work/${ABI}/libfrida-gadget.script.so"
+            cp gadget_work/bypass.js "gadget_work/${ABI}/libreqable_helper.script.so"
           done
 
           # 4. Decompile with apktool, patch smali, copy the gadget
@@ -877,7 +1335,7 @@ jobs:
           text = open(target_smali, encoding="utf-8").read()
 
           inject = (
-              '\n    const-string v0, "frida-gadget"\n'
+              '\n    const-string v0, "reqable_helper"\n'
               '    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V\n'
           )
 
@@ -926,18 +1384,18 @@ jobs:
                       return "".join(lines)
               return None
 
-          if '"frida-gadget"' in text:
+          if '"reqable_helper"' in text:
               print("Frida Gadget loadLibrary already present; skipping smali injection.")
           else:
               patched = patch_method(text, "attachBaseContext", "(Landroid/content/Context;)V")
               if patched is not None:
                   text = patched
-                  print("loadLibrary(\"frida-gadget\") inserted in attachBaseContext")
+                  print("loadLibrary(\"reqable_helper\") inserted in attachBaseContext")
               else:
                   patched = patch_method(text, "onCreate", "(Landroid/os/Bundle;)V")
                   if patched is not None:
                       text = patched
-                      print("loadLibrary(\"frida-gadget\") inserted in onCreate")
+                      print("loadLibrary(\"reqable_helper\") inserted in onCreate")
                   else:
                       # Neither method exists: create attachBaseContext that
                       # loads the gadget and delegates to the superclass.
@@ -955,7 +1413,7 @@ jobs:
                           ".end method\n"
                       )
                       text = text.rstrip() + "\n" + new_method
-                      print("Created attachBaseContext with loadLibrary(\"frida-gadget\")")
+                      print("Created attachBaseContext with loadLibrary(\"reqable_helper\")")
           open(target_smali, "w", encoding="utf-8").write(text)
 
           # Copy gadget files to dec/lib/<abi>/ for the ABIs chosen and
@@ -1188,18 +1646,18 @@ jobs:
           with zipfile.ZipFile(apk) as z:
               names = z.namelist()
               gadget_abis = sorted({n.split("/")[1] for n in names
-                                    if n.startswith("lib/") and n.endswith("/libfrida-gadget.so")})
+                                    if n.startswith("lib/") and n.endswith("/libreqable_helper.so")})
               if inject:
                   if not gadget_abis:
                       print("::error::Frida Gadget missing from final APK.")
                       sys.exit(1)
                   for abi in gadget_abis:
-                      for suffix in ("libfrida-gadget.config.so", "libfrida-gadget.script.so"):
+                      for suffix in ("libreqable_helper.config.so", "libreqable_helper.script.so"):
                           entry = f"lib/{abi}/{suffix}"
                           if entry not in names:
                               print(f"::error::{entry} missing from final APK.")
                               sys.exit(1)
-                      if b"Reqable-Bypass" not in z.read(f"lib/{abi}/libfrida-gadget.script.so"):
+                      if b"Reqable-Bypass" not in z.read(f"lib/{abi}/libreqable_helper.script.so"):
                           print(f"::error::Bypass script for {abi} looks wrong.")
                           sys.exit(1)
                   print("Frida Gadget + config + script present for:", ", ".join(gadget_abis))
@@ -1223,6 +1681,7 @@ jobs:
               ("Network security config", os.environ.get("NSC_STATUS", "unknown")),
               ("Language resources", os.environ.get("LANG_STATUS", "kept")),
               ("Resource optimization", os.environ.get("OPTIMIZE_STATUS", "not requested")),
+              ("Reqable proxy", os.environ.get("PROXY_STATUS", "off")),
               ("Final APK", os.path.basename(apk)),
           ]
           summary = os.environ.get("GITHUB_STEP_SUMMARY")
