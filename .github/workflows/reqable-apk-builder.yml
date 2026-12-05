@@ -226,8 +226,7 @@ jobs:
           rm -rf reqable_work
 
       # ============================================================
-      # Step 2: 注入 Frida Gadget + Tigon bypass 脚本
-      # 这是 Muse/Tigon 真正需要的步骤。
+      # Step 2: 注入 Frida Gadget + Tigon bypass 脚本 (核心修复)
       # ============================================================
       - name: Inject Frida Gadget + Tigon Bypass Script
         if: ${{ github.event.inputs.inject_frida == 'true' }}
@@ -249,7 +248,7 @@ jobs:
           unxz -f gadget_work/gadget-arm.so.xz
           mv gadget_work/gadget-arm.so gadget_work/armeabi-v7a/libfrida-gadget.so
 
-          # ---------- 2. Gadget 配置 (script 模式，启动时自动加载) ----------
+          # ---------- 2. Gadget 配置 (script 模式) ----------
           for ABI in arm64-v8a armeabi-v7a; do
             cat > "gadget_work/${ABI}/libfrida-gadget.config.so" << 'EOF'
           {
@@ -262,20 +261,21 @@ jobs:
           EOF
           done
 
-          # ---------- 3. Tigon / Meta bypass 脚本 ----------
+          # ---------- 3. 增强版 Tigon / Meta bypass 脚本 ----------
           cat > gadget_work/bypass.js << 'JSEOF'
           'use strict';
 
           function log(msg) { console.log("[Muse-Tigon-Bypass] " + msg); }
 
-          // A. 禁用 Tigon MNS 的证书验证 / 信任 sandbox 证书
+          // A. 核心：修改 TigonMNSConfig 标志，绕过 Tigon MNS 的证书校验
           function hookTigonMNS() {
             Java.perform(function () {
               try {
                 const Holder = Java.use("com.facebook.tigon.tigonmns.TigonMNSServiceHolder");
-                Holder.initHybrid.overloads.forEach(function (ol) {
+                Holder.initHybrid.overloads.forEach(function (ol, i) {
                   const sig = ol.argumentTypes.map(function (t) { return t.className; });
                   if (sig.length >= 1 && sig[0] === "com.facebook.tigon.tigonmns.TigonMNSConfig") {
+                    log("Hooking initHybrid overload #" + i);
                     ol.implementation = function () {
                       const cfg = arguments[0];
                       if (cfg) {
@@ -377,8 +377,6 @@ jobs:
           done
 
           # ---------- 4. 用 apktool 反编译，patch smali + 复制 gadget ----------
-          # APKEditor is a resources editor and does not produce apktool-style
-          # dec/smali* directories, so use apktool for the smali patch.
           rm -rf dec
           java -Xmx5g -jar tools_cache/apktool.jar d --no-res -f base_app.apk -o dec
 
@@ -388,7 +386,6 @@ jobs:
           # 找 launcher activity
           aapt2 = os.environ.get("AAPT2")
           if not aapt2:
-              # fallback: find aapt2
               aapt2 = subprocess.run(
                   "find /usr/local/lib/android/sdk/build-tools -name aapt2 | sort -V | tail -n1",
                   shell=True, capture_output=True, text=True
@@ -400,8 +397,6 @@ jobs:
           ).stdout
 
           launcher = None
-          # 简单解析：找 MAIN + LAUNCHER 的 activity name
-          # 用 aapt2 dump badging 更稳
           badging = subprocess.run(
               [aapt2, "dump", "badging", "base_app.apk"],
               capture_output=True, text=True
@@ -415,17 +410,14 @@ jobs:
               print("::error:: 无法找到 launcher activity，无法注入 Frida。")
               sys.exit(1)
 
-          # 在 dec 目录中递归找对应 smali (apktool: dec/smali, dec/smali_classes2, ...)
           launcher_rel = launcher.replace(".", "/") + ".smali"
           smali_dirs = sorted(d for d in glob.glob("dec/smali*") if os.path.isdir(d))
           target_smali = None
-          # 1) exact path under a smali root
           for sd in smali_dirs:
               candidate = os.path.join(sd, launcher_rel)
               if os.path.exists(candidate):
                   target_smali = candidate
                   break
-          # 2) recursive suffix match anywhere under dec/
           if not target_smali:
               suffix = "/" + launcher_rel
               for root, _, files in os.walk("dec"):
@@ -436,7 +428,6 @@ jobs:
                           break
                   if target_smali:
                       break
-          # 3) fallback: any Activity subclass (superclass name contains Activity)
           if not target_smali:
               pkg_prefix = "/".join(launcher.split(".")[:2]) + "/"
               super_re = re.compile(r"^\.super\s+L[^;\s]*Activity;", re.M)
@@ -463,10 +454,6 @@ jobs:
                   print("Fallback launcher smali:", target_smali)
 
           if not target_smali:
-              print("dec top-level:", sorted(os.listdir("dec")) if os.path.isdir("dec") else "<missing>")
-              print("smali dirs:", smali_dirs)
-              for sd in smali_dirs:
-                  print(sd, "entries:", sorted(os.listdir(sd))[:20])
               print("::error:: 找不到可注入的 launcher/Activity smali。")
               sys.exit(1)
 
@@ -479,8 +466,6 @@ jobs:
           )
 
           def patch_method(text, name, sig):
-              # Insert loadLibrary at the start of name+sig, handling
-              # .locals/.registers and leading .param/.annotation directives.
               lines = text.splitlines(True)
               for i, line in enumerate(lines):
                   if line.startswith(".method") and (name + sig) in line:
@@ -493,7 +478,6 @@ jobs:
                               if kind == "locals" and n < 1:
                                   lines[j] = lines[j].replace(".locals %d" % n, ".locals 1")
                               elif kind == "registers" and n < 3:
-                                  # p0=this, p1=arg, need v0 as a separate register
                                   lines[j] = lines[j].replace(".registers %d" % n, ".registers 3")
                               insert_at = j + 1
                               continue
@@ -520,8 +504,6 @@ jobs:
                   text = patched
                   print("✅ 在 attachBaseContext 中插入 loadLibrary")
               else:
-                  # Neither method exists: create onCreate that loads the
-                  # gadget and delegates to the superclass.
                   sm = re.search(r"^\.super\s+(L[^;\s]+;)", text, re.M)
                   if not sm:
                       print("::error:: 目标类没有 .super，无法创建 onCreate。")
@@ -539,7 +521,6 @@ jobs:
                   print("✅ 创建 onCreate 并插入 loadLibrary(\"frida-gadget\")")
           open(target_smali, "w", encoding="utf-8").write(text)
 
-          # 复制 gadget 文件到 dec/lib/<abi>/ (only ABIs present in APK, to avoid size bloat)
           import zipfile as _zf
           try:
               _present = sorted({n.split("/")[1] for n in _zf.ZipFile("base_app.apk").namelist() if n.startswith("lib/") and len(n.split("/")) > 2})
@@ -557,8 +538,6 @@ jobs:
                   shutil.copy2(os.path.join(src_dir, fn), os.path.join(dst_dir, fn))
               print(f"Copied gadget for {abi}")
 
-          # Keep native libs stored uncompressed so System.loadLibrary works
-          # even when the app sets extractNativeLibs=false.
           yml_path = os.path.join("dec", "apktool.yml")
           if os.path.exists(yml_path):
               yml = open(yml_path, encoding="utf-8").read()
@@ -574,7 +553,7 @@ jobs:
           unzip -tqq base_app_frida.apk
           mv base_app_frida.apk base_app.apk
           rm -rf dec gadget_work
-          echo "✅ Frida Gadget 与 Tigon bypass 脚本已注入。"
+          echo "✅ Frida Gadget 与增强版 Tigon bypass 脚本已注入。"
 
       # ============================================================
       # 签名 & 上传
