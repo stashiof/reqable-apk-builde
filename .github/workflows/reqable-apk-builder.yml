@@ -539,8 +539,15 @@ jobs:
                   print("✅ 创建 onCreate 并插入 loadLibrary(\"frida-gadget\")")
           open(target_smali, "w", encoding="utf-8").write(text)
 
-          # 复制 gadget 文件到 dec/lib/<abi>/
-          for abi in ["arm64-v8a", "armeabi-v7a"]:
+          # 复制 gadget 文件到 dec/lib/<abi>/ (only ABIs present in APK, to avoid size bloat)
+          import zipfile as _zf
+          try:
+              _present = sorted({n.split("/")[1] for n in _zf.ZipFile("base_app.apk").namelist() if n.startswith("lib/") and len(n.split("/")) > 2})
+          except Exception:
+              _present = []
+          _abis = [a for a in _present if a in ("arm64-v8a", "armeabi-v7a")] or ["arm64-v8a"]
+          print("APK native ABIs:", _present, "gadget ABIs:", _abis)
+          for abi in _abis:
               src_dir = f"gadget_work/{abi}"
               if not os.path.isdir(src_dir):
                   continue
@@ -602,3 +609,68 @@ jobs:
           name: Reqable-Ready-APK-Tigon
           path: output_signed/*.apk
           compression-level: 0
+
+  preview_screenshot:
+    name: Preview Screenshot (emulator)
+    needs: build_reqable_apk
+    runs-on: macos-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - name: Download built APK
+        uses: actions/download-artifact@v4
+        with:
+          name: Reqable-Ready-APK-Tigon
+          path: preview_apk
+
+      - name: Prepare preview script
+        run: |
+          cat > preview.sh << 'EOS'
+          #!/bin/bash
+          set +e
+          mkdir -p preview_out
+          APK=$(find preview_apk -name "*.apk" | head -n1)
+          echo "APK: $APK" | tee preview_out/result.txt
+          ls -lh "$APK" >> preview_out/result.txt 2>&1
+          adb wait-for-device
+          adb shell getprop ro.product.cpu.abi | tee -a preview_out/result.txt
+          adb install -r "$APK" > preview_out/install.log 2>&1
+          echo "install exit: $?" | tee -a preview_out/result.txt
+          cat preview_out/install.log
+          PKG="com.facebook.aura"
+          adb shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1 > preview_out/launch.log 2>&1
+          echo "launch exit: $?" | tee -a preview_out/result.txt
+          cat preview_out/launch.log
+          sleep 20
+          adb shell pidof "$PKG" > preview_out/pid.txt 2>&1
+          echo "pid: $(cat preview_out/pid.txt)" | tee -a preview_out/result.txt
+          adb exec-out screencap -p > preview_out/preview.png
+          adb logcat -d -t 800 > preview_out/logcat.txt 2>&1
+          adb shell dumpsys activity top > preview_out/activity-top.txt 2>&1
+          ls -lh preview_out | tee -a preview_out/result.txt
+          if [ -n "$GITHUB_STEP_SUMMARY" ]; then
+            echo "## App preview" >> "$GITHUB_STEP_SUMMARY"
+            cat preview_out/result.txt >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit 0
+          EOS
+          chmod +x preview.sh
+
+      - name: Run emulator, launch app, screenshot
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: arm64-v8a
+          target: google_apis
+          profile: pixel_6
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: ./preview.sh
+
+      - name: Upload preview screenshot and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: App-Preview-Screenshot
+          path: preview_out/*
+          if-no-files-found: warn
