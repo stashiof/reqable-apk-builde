@@ -638,14 +638,15 @@ jobs:
           echo "install exit: $?" | tee -a preview_out/result.txt
           cat preview_out/install.log
           PKG="com.facebook.aura"
-          adb shell monkey -p "$PKG" -c android.intent.category.LAUNCHER 1 > preview_out/launch.log 2>&1
+          adb logcat -c
+          adb shell am start -W -n "$PKG/com.facebook.aura.main.AuraMainActivity" > preview_out/launch.log 2>&1
           echo "launch exit: $?" | tee -a preview_out/result.txt
           cat preview_out/launch.log
           sleep 20
           adb shell pidof "$PKG" > preview_out/pid.txt 2>&1
           echo "pid: $(cat preview_out/pid.txt)" | tee -a preview_out/result.txt
           adb exec-out screencap -p > preview_out/preview.png
-          adb logcat -d -t 800 > preview_out/logcat.txt 2>&1
+          adb logcat -d > preview_out/logcat.txt 2>&1
           adb shell dumpsys activity top > preview_out/activity-top.txt 2>&1
           ls -lh preview_out | tee -a preview_out/result.txt
           if [ -n "$GITHUB_STEP_SUMMARY" ]; then
